@@ -1,154 +1,89 @@
-"""Tests for batch-mode backup normalization.
-
-Ensures create_backup always returns the .backup subdir regardless of
-whether a custom on_progress / process_id is supplied.
-"""
-
-from unittest.mock import MagicMock, patch
+"""End-to-end batch mode tests, using a fake makemkvcon."""
 
 import pytest
 
-from ripper.config.settings import Settings
-from ripper.tui.flows import create_backup
+from ripper.core.disc import DiscInfo
+from ripper.core.makemkv import MakeMKVError
+from ripper.tui import batch
+from ripper.tui.jobs import plan_movie
 
 
 @pytest.fixture
-def settings(tmp_path) -> Settings:
-    """Settings with temp directories for testing."""
-    return Settings(
-        staging_dir=tmp_path / "staging",
-        movies_dir=tmp_path / "movies",
-        tv_dir=tmp_path / "tv",
-        device="/dev/null",
-        tmdb_api_key="",
-    )
+def session(settings, insert_disc, monkeypatch):
+    """Run a batch: each disc is (title, source) and its rip is auto-confirmed."""
+    monkeypatch.setattr(batch, "eject_disc", lambda _: True)
 
+    def _run(discs: list[str], choose=None) -> None:
+        queue = list(discs)
 
-class TestCreateBackupBatch:
-    """Verify create_backup returns .backup subdir in all call variants."""
+        def _load() -> None:
+            source = queue.pop(0)
+            insert_disc([(f"{source}.mpls", 7200, 90)], name=source)
 
-    def test_default_progress_returns_backup_subdir(
-        self, settings, tmp_path,
-    ):
-        """Default call (no on_progress) returns staging/.backup."""
-        staging = tmp_path / "my-staging"
+        def _wait_for_disc(*_):
+            _load()
+            return True
 
-        with patch("ripper.tui.flows.start_rip_with_status"):
-            result = create_backup(settings, staging)
-
-        assert result == staging / ".backup"
-        assert result.name == ".backup"
-
-    def test_custom_progress_returns_backup_subdir(
-        self, settings, tmp_path,
-    ):
-        """Concurrent call with custom on_progress returns staging/.backup."""
-        staging = tmp_path / "my-staging"
-        custom_cb = MagicMock()
-
-        with patch("ripper.tui.flows.start_rip_with_status"):
-            result = create_backup(
-                settings, staging,
-                on_progress=custom_cb,
-                process_id="backup-disc2",
-            )
-
-        assert result == staging / ".backup"
-        assert result.name == ".backup"
-
-    def test_custom_progress_forwarded_to_rip(
-        self, settings, tmp_path,
-    ):
-        """Custom on_progress and process_id are forwarded to the rip fn."""
-        staging = tmp_path / "my-staging"
-        custom_cb = MagicMock()
-
-        with patch(
-            "ripper.tui.flows.start_rip_with_status",
-        ) as mock_start:
-            create_backup(
-                settings, staging,
-                on_progress=custom_cb,
-                process_id="backup-disc3",
-            )
-
-        mock_start.assert_called_once()
-        _, kwargs = mock_start.call_args
-        assert kwargs["on_progress"] is custom_cb
-        assert kwargs["process_id"] == "backup-disc3"
-
-    def test_default_uses_print_progress(self, settings, tmp_path):
-        """When no on_progress given, print_progress is used."""
-        from ripper.tui.display import print_progress
-
-        staging = tmp_path / "my-staging"
-
-        with patch(
-            "ripper.tui.flows.start_rip_with_status",
-        ) as mock_start:
-            create_backup(settings, staging)
-
-        _, kwargs = mock_start.call_args
-        assert kwargs["on_progress"] is print_progress
-
-    def test_creates_staging_parent_dir(self, settings, tmp_path):
-        """Staging dir is created if it doesn't exist."""
-        staging = tmp_path / "deep" / "nested" / "staging"
-        assert not staging.exists()
-
-        with patch("ripper.tui.flows.start_rip_with_status"):
-            result = create_backup(settings, staging)
-
-        assert staging.exists()
-        assert result == staging / ".backup"
-
-
-class TestBatchRescan:
-    """Batch mode must re-scan from backup after creating it."""
-
-    def test_rescan_exists_in_run_batch(self):
-        """After backup, _scan_disc must be called with backup_dir=
-        so title IDs match the backup."""
-        import inspect
-
-        from ripper.tui.app import run_batch
-
-        source = inspect.getsource(run_batch)
-        assert "_scan_disc(settings, backup_dir=backup_dir)" in source, (
-            "run_batch must re-scan from backup after backup step "
-            "so title IDs match (see interactive mode lines 130-141)"
+        _load()
+        monkeypatch.setattr(batch, "wait_for_disc", _wait_for_disc)
+        monkeypatch.setattr(batch, "ask", lambda _: "" if queue else "done")
+        monkeypatch.setattr(
+            batch, "choose_job", choose or (lambda _, d: plan_movie(d, d.name))
         )
+        monkeypatch.setattr(batch, "ask_yes_no", lambda *_, **__: False)
+        batch.run_batch(settings)
+
+    return _run
 
 
-class TestFinishPendingDiscNoAutoDelete:
-    """_finish_pending_disc must NOT auto-delete backup."""
-
-    def test_backup_not_deleted_after_finish(self):
-        """Verify _finish_pending_disc source doesn't contain
-        shutil.rmtree of backup_dir."""
-        import inspect
-
-        from ripper.tui.app import _finish_pending_disc
-
-        source = inspect.getsource(_finish_pending_disc)
-        assert "shutil.rmtree" not in source, (
-            "_finish_pending_disc must not auto-delete backups. "
-            "Deletion should be deferred to end of batch."
-        )
+def _movies(settings) -> set[str]:
+    return {p.stem for p in settings.movies_dir.rglob("*.mkv")}
 
 
-class TestRemuxProgressCallback:
-    """Background remux must receive a progress callback."""
+def test_every_disc_ends_up_in_the_library(session, settings):
+    session(["A", "B", "C"])
+    assert _movies(settings) == {"A", "B", "C"}
 
-    def test_batch_passes_progress_to_remux(self):
-        """run_batch source must pass on_progress to
-        start_remux_background."""
-        import inspect
 
-        from ripper.tui.app import run_batch
+def test_backups_kept_from_an_earlier_run_are_not_replaced(session, settings):
+    kept = settings.staging_dir / ".backup-disc1" / "precious"
+    kept.mkdir(parents=True)
+    session(["A"])
+    assert kept.exists()
+    assert (settings.staging_dir / ".backup-disc2").exists()
 
-        source = inspect.getsource(run_batch)
-        assert "on_progress=" in source, (
-            "run_batch must pass on_progress to "
-            "start_remux_background for ConcurrentProgress display"
-        )
+
+def test_one_failed_remux_does_not_stop_the_others(session, settings, monkeypatch):
+    real = batch.remux_job
+
+    def _remux(settings, job, *args):
+        if job.name == "A":
+            raise MakeMKVError("disc rot")
+        return real(settings, job, *args)
+
+    monkeypatch.setattr(batch, "remux_job", _remux)
+    session(["A", "B"])
+    assert _movies(settings) == {"B"}
+
+
+def test_ctrl_c_drops_the_current_disc_but_not_the_background_one(
+    session, settings, monkeypatch
+):
+    def _choose(_, disc_info: DiscInfo):
+        if disc_info.name == "B":
+            raise KeyboardInterrupt
+        return plan_movie(disc_info, disc_info.name)
+
+    monkeypatch.setattr(batch, "show_menu", lambda *_: 0)  # continue
+    session(["A", "B", "C"], choose=_choose)
+    assert _movies(settings) == {"A", "C"}
+
+
+def test_taken_destination_asks_again_rather_than_losing_the_backup(session, settings):
+    existing = settings.movies_dir / "A" / "A.mkv"
+    existing.parent.mkdir(parents=True)
+    existing.write_bytes(b"original")
+    names = iter(["A", "A2"])
+    session(["A"], choose=lambda _, d: plan_movie(d, next(names)))
+    assert _movies(settings) == {"A", "A2"}
+    assert existing.read_bytes() == b"original"

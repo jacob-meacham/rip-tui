@@ -30,6 +30,16 @@ class TestCleanDiscName:
     def test_already_clean(self):
         assert clean_disc_name("INCEPTION") == "Inception"
 
+    def test_strips_anniversary_edition(self):
+        name = "Mary Poppins 50th Anniversary Edition"
+        assert clean_disc_name(name) == "Mary Poppins"
+
+    def test_keeps_a_title_that_looks_like_an_edition(self):
+        assert clean_disc_name("EXTENDED") == "Extended"
+
+    def test_apostrophes_do_not_start_a_new_word(self):
+        assert clean_disc_name("HOWL'S_MOVING_CASTLE") == "Howl's Moving Castle"
+
 
 class TestMatchTitle:
     def test_exact_match(self):
@@ -71,27 +81,18 @@ class TestMatchTitle:
 
 
 class TestMatchEpisodesByDuration:
-    def test_exact_match(self):
-        titles = [(0, 2700), (1, 2580), (2, 2640)]  # 45m, 43m, 44m
+    def test_distinct_runtimes_match(self):
+        titles = [(0, 2700), (1, 5400)]
+        episodes = [(1, 5350), (2, 2750)]
+        assert match_episodes_by_duration(titles, episodes) == {0: 2, 1: 1}
+
+    def test_ambiguous_runtimes_match_nothing(self):
+        titles = [(0, 2700), (1, 2580), (2, 2640)]
         episodes = [(1, 2700), (2, 2580), (3, 2640)]
-        result = match_episodes_by_duration(titles, episodes)
-        assert result == {0: 1, 1: 2, 2: 3}
+        assert match_episodes_by_duration(titles, episodes) == {}
 
-    def test_within_tolerance(self):
-        titles = [(0, 2700), (1, 2600)]
-        episodes = [(1, 2750), (2, 2550)]  # within 120s
-        result = match_episodes_by_duration(titles, episodes, tolerance_seconds=120)
-        assert result == {0: 1, 1: 2}
+    def test_one_title_without_an_episode_matches_nothing(self):
+        assert match_episodes_by_duration([(0, 2700), (1, 900)], [(1, 2700)]) == {}
 
-    def test_no_match_outside_tolerance(self):
-        titles = [(0, 2700)]
-        episodes = [(1, 1800)]  # 15 min difference
-        result = match_episodes_by_duration(titles, episodes, tolerance_seconds=120)
-        assert result == {}
-
-    def test_more_titles_than_episodes(self):
-        titles = [(0, 2700), (1, 2580), (2, 900)]  # 3rd is short
-        episodes = [(1, 2700), (2, 2580)]
-        result = match_episodes_by_duration(titles, episodes)
-        assert len(result) == 2
-        assert 2 not in result
+    def test_two_titles_for_one_episode_match_nothing(self):
+        assert match_episodes_by_duration([(0, 2700), (1, 2710)], [(1, 2700)]) == {}

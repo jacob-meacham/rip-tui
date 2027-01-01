@@ -42,6 +42,7 @@ class NotificationDispatcher:
 
     def __init__(self, notifiers: list[Notifier]) -> None:
         self._notifiers = list(notifiers)
+        self._threads: list[threading.Thread] = []
 
     @property
     def enabled(self) -> bool:
@@ -56,17 +57,30 @@ class NotificationDispatcher:
                 args=(notifier, event),
                 daemon=True,
             )
+            self._threads.append(thread)
             thread.start()
+
+    def flush(self, timeout: float = 10) -> None:
+        """Wait for sends in progress.
+
+        Call before exiting: daemon threads die with the process, which would
+        drop the final "rip complete" message.
+        """
+        for thread in self._threads:
+            thread.join(timeout=timeout)
+        self._threads.clear()
 
     @staticmethod
     def _safe_send(
-        notifier: Notifier, event: NotificationEvent,
+        notifier: Notifier,
+        event: NotificationEvent,
     ) -> None:
         """Send with exception guard."""
         try:
             notifier.send(event)
         except Exception:
             logger.warning(
-                "Notifier %s failed", type(notifier).__name__,
+                "Notifier %s failed",
+                type(notifier).__name__,
                 exc_info=True,
             )

@@ -17,7 +17,7 @@ from rich.table import Table
 from rich.text import Text
 
 from ripper.core.disc import DiscInfo, ExtraType, Title
-from ripper.core.ripper import RipProgress
+from ripper.core.progress import ProgressCallback, RipProgress
 from ripper.metadata.classifier import classify_extra
 from ripper.utils.formatting import fmt_duration, fmt_rate, fmt_size
 from ripper.utils.matching import find_title_for_mkv
@@ -32,21 +32,13 @@ def format_progress_line(progress: RipProgress) -> str:
     pct = progress.percent
     filled = int(_BAR_WIDTH * pct / 100)
     bar = "\u2588" * filled + "\u2591" * (_BAR_WIDTH - filled)
-    title = (progress.title_name or "Working")[:34]
+    title = progress.label[:34]
 
     parts = [f"\r  {title:<34s} {bar}  {pct:5.1f}%"]
     if progress.total_bytes > 0:
         parts.append(
-            f"  {fmt_size(progress.current_bytes)}"
-            f" / {fmt_size(progress.total_bytes)}"
+            f"  {fmt_size(progress.current_bytes)} / {fmt_size(progress.total_bytes)}"
         )
-    elif progress.current_bytes > 0:
-        parts.append(f"  {fmt_size(progress.current_bytes)}")
-    else:
-        if progress.title_name and progress.title_name != "Starting MakeMKV":
-            parts.append("  Working...")
-        else:
-            parts.append("  Initializing...")
     if progress.bytes_per_second and progress.bytes_per_second > 0:
         parts.append(f"  {fmt_rate(progress.bytes_per_second)}")
     if progress.eta_seconds is not None:
@@ -61,33 +53,6 @@ def print_progress(progress: RipProgress) -> None:
     sys.stdout.flush()
 
 
-def start_rip_with_status(
-    label: str,
-    rip_fn,
-    *args,
-    **kwargs,
-) -> None:
-    """Print a label and immediate progress line, then rip."""
-    console.print()
-    console.print(f"  [bold]{label}[/]")
-    console.print("  [dim]Starting MakeMKV...[/]")
-    on_progress = kwargs.get("on_progress")
-    if on_progress:
-        on_progress(
-            RipProgress(
-                title_id=0,
-                title_name="Starting MakeMKV",
-                percent=0.0,
-                current_bytes=0,
-                total_bytes=0,
-                eta_seconds=None,
-            )
-        )
-    rip_fn(*args, **kwargs)
-    # Newline after the \r progress line
-    console.print()
-
-
 class ConcurrentProgress:
     """Context manager for displaying multiple progress bars at once.
 
@@ -100,9 +65,11 @@ class ConcurrentProgress:
         self._lock = threading.Lock()
         self._live: Live | None = None
 
-    def __enter__(self) -> "ConcurrentProgress":
+    def __enter__(self) -> ConcurrentProgress:
         self._live = Live(
-            self._render(), console=console, refresh_per_second=4,
+            self._render(),
+            console=console,
+            refresh_per_second=4,
         )
         self._live.__enter__()
         return self
@@ -119,17 +86,12 @@ class ConcurrentProgress:
         if self._live:
             self._live.update(self._render())
 
-    def remove(self, slot_id: str) -> None:
-        """Remove a slot when its operation completes."""
-        with self._lock:
-            self._slots.pop(slot_id, None)
-        if self._live:
-            self._live.update(self._render())
-
-    def make_callback(self, slot_id: str):
+    def make_callback(self, slot_id: str) -> ProgressCallback:
         """Return a ProgressCallback bound to a specific slot."""
+
         def _cb(progress: RipProgress) -> None:
             self.update(slot_id, progress)
+
         return _cb
 
     def _render(self) -> Panel:
@@ -155,8 +117,8 @@ class ConcurrentProgress:
 
 def classify_extras_interactive(
     extras: list[Path],
-    disc_info: DiscInfo | None = None,
-    dispatcher: "NotificationDispatcher | None" = None,
+    disc_info: DiscInfo,
+    dispatcher: NotificationDispatcher | None = None,
 ) -> dict[Path, ExtraType]:
     """Interactive extras classification using a selection menu."""
     from ripper.notifications import EventType, NotificationEvent
@@ -164,57 +126,36 @@ def classify_extras_interactive(
     classifications: dict[Path, ExtraType] = {}
 
     if dispatcher and dispatcher.enabled:
-        dispatcher.notify(NotificationEvent(
-            event_type=EventType.ACTION_NEEDED,
-            message="Classify extras",
-        ))
+        dispatcher.notify(
+            NotificationEvent(
+                event_type=EventType.ACTION_NEEDED,
+                message="Classify extras",
+            )
+        )
 
     console.print()
     console.print("  [bold]Classify extras for Emby:[/]")
     console.print()
 
-    # Build title lookup from disc_info for DiscDB names
-    discdb_titles = {}
-    if disc_info:
-        for t in disc_info.titles:
-            if t.discdb_info and t.discdb_info.item_title:
-                discdb_titles[t.id] = t
-
-    discdb_title_list = list(discdb_titles.values())
-
     for i, path in enumerate(extras):
-        size = path.stat().st_size if path.exists() else 0
-
-        # Try to match this file to a disc title with DiscDB info
-        suggested = None
+        title = find_title_for_mkv(path, disc_info.titles)
+        suggested = (title.suggested_extra_type if title else None) or classify_extra(
+            path.stem
+        )
         label = path.stem
-        matched = find_title_for_mkv(path, discdb_title_list)
-        if matched:
-            label = matched.discdb_info.item_title  # type: ignore[union-attr]
-            suggested = matched.suggested_extra_type
-
-        if suggested is None:
-            suggested = classify_extra(path.stem)
+        if title:
+            label = f"{path.stem}  {title.duration_display}"
 
         classifications[path] = suggested
         console.print(
-            f"  [cyan]{i + 1:>2d}[/]  {label[:40]:<40s}  "
-            f"{fmt_size(size):>8s}  [dim][{suggested.value}][/]"
+            f"  [cyan]{i + 1:>2d}[/]  {label[:52]:<52s}  "
+            f"{fmt_size(path.stat().st_size):>8s}  [dim]\\[{suggested.value}][/]"
         )
 
     console.print()
-    console.print(
-        "  [dim]Change: '<number> <category>'"
-        " (e.g. '1 featurettes')[/]"
-    )
-    console.print(
-        "  [dim]Categories: extras, behind the scenes,"
-        " deleted scenes,[/]"
-    )
-    console.print(
-        "  [dim]  featurettes, interviews, scenes,"
-        " shorts, trailers[/]"
-    )
+    console.print("  [dim]Change: '<number> <category>' (e.g. '1 featurettes')[/]")
+    console.print("  [dim]Categories: extras, behind the scenes, deleted scenes,[/]")
+    console.print("  [dim]  featurettes, interviews, scenes, shorts, trailers[/]")
     console.print("  [dim]Press Enter to accept all.[/]")
 
     valid_types = {et.value: et for et in ExtraType}
@@ -242,9 +183,7 @@ def classify_extras_interactive(
             continue
 
         if idx < 1 or idx > len(extras_list):
-            console.print(
-                f"  [red]Number must be 1-{len(extras_list)}[/]"
-            )
+            console.print(f"  [red]Number must be 1-{len(extras_list)}[/]")
             continue
 
         category = parts[1].lower()
@@ -257,13 +196,6 @@ def classify_extras_interactive(
         console.print(f"  [green]{idx} -> {category}[/]")
 
     return classifications
-
-
-def title_display_name(t: Title) -> str:
-    """Best display name for a title: DiscDB item_title or raw name."""
-    if t.discdb_info and t.discdb_info.item_title:
-        return t.discdb_info.item_title
-    return t.name
 
 
 def _title_type_label(t: Title) -> str:
@@ -281,7 +213,8 @@ def _title_type_label(t: Title) -> str:
 
 
 def print_title_table(
-    disc_info: DiscInfo, show_source: bool = False,
+    disc_info: DiscInfo,
+    show_source: bool = False,
 ) -> None:
     """Print title table using Rich."""
     table = Table(show_header=True, padding=(0, 1))
@@ -303,13 +236,15 @@ def print_title_table(
         ]
         if show_source:
             row.append(f"[dim]{t.source_file}[/]" if t.source_file else "")
-        row.extend([
-            title_display_name(t)[:45],
-            _title_type_label(t),
-            t.duration_display,
-            t.size_display,
-            str(t.chapter_count),
-        ])
+        row.extend(
+            [
+                t.display_name[:45],
+                _title_type_label(t),
+                t.duration_display,
+                t.size_display,
+                str(t.chapter_count),
+            ]
+        )
         table.add_row(*row)
 
     console.print(table)

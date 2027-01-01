@@ -2,83 +2,56 @@
 
 from pathlib import Path
 
+import pytest
+
 from ripper.core.disc import Title
-from ripper.utils.matching import find_title_for_mkv, match_title_id
+from ripper.utils.matching import (
+    disc_order,
+    find_title_for_mkv,
+    title_id_from_filename,
+)
 
 
-def _make_title(title_id: int, name: str = "Test") -> Title:
-    return Title(
-        id=title_id,
-        name=name,
-        duration_seconds=3600,
-        size_bytes=1_000_000,
-        chapter_count=10,
-    )
+def _title(title_id: int, output_file: str = "") -> Title:
+    return Title(title_id, "Test", 3600, 1_000, 10, output_file=output_file)
 
 
-class TestMatchTitleId:
-    def test_matches_t_pattern(self):
-        assert match_title_id("t00", 0) is True
-
-    def test_matches_t_pattern_with_prefix(self):
-        assert match_title_id("disc_t03_feature", 3) is True
-
-    def test_matches_title_pattern(self):
-        assert match_title_id("title05", 5) is True
-
-    def test_matches_title_underscore_pattern(self):
-        assert match_title_id("title_12", 12) is True
-
-    def test_case_insensitive(self):
-        assert match_title_id("T03", 3) is True
-        assert match_title_id("Title05", 5) is True
-
-    def test_no_match(self):
-        assert match_title_id("something_else", 5) is False
-
-    def test_wrong_id(self):
-        assert match_title_id("t03", 5) is False
-
-    def test_zero_padded(self):
-        assert match_title_id("t01", 1) is True
-        assert match_title_id("title01", 1) is True
+@pytest.mark.parametrize(
+    ("filename", "expected"),
+    [
+        ("Dune_t03.mkv", 3),
+        ("t00.mkv", 0),
+        ("title05.mkv", 5),
+        ("title_12.mkv", 12),
+        ("Dune_T03.mkv", 3),
+        ("Dune_t100.mkv", 100),
+        ("T2_t00.mkv", 0),  # the disc name can look like a title ID
+        ("something_else.mkv", None),
+        ("part01.mkv", None),
+    ],
+)
+def test_title_id_from_filename(filename, expected):
+    assert title_id_from_filename(Path(filename)) == expected
 
 
-class TestFindTitleForMkv:
-    def test_finds_matching_title(self):
-        titles = [_make_title(0, "Intro"), _make_title(3, "Feature")]
-        mkv = Path("/tmp/t03.mkv")
-        result = find_title_for_mkv(mkv, titles)
-        assert result is not None
-        assert result.id == 3
+def test_reported_output_name_wins_over_the_number_in_it():
+    titles = [_title(3), _title(7, output_file="Dune_t03.mkv")]
+    assert find_title_for_mkv(Path("/x/Dune_t03.mkv"), titles) is titles[1]
 
-    def test_returns_none_when_no_match(self):
-        titles = [_make_title(0), _make_title(1)]
-        mkv = Path("/tmp/unknown.mkv")
-        result = find_title_for_mkv(mkv, titles)
-        assert result is None
 
-    def test_empty_titles_list(self):
-        mkv = Path("/tmp/t00.mkv")
-        assert find_title_for_mkv(mkv, []) is None
+def test_title_ten_is_not_mistaken_for_title_one():
+    titles = [_title(1), _title(10)]
+    assert find_title_for_mkv(Path("title_10.mkv"), titles) is titles[1]
 
-    def test_matches_title_pattern(self):
-        titles = [_make_title(5, "Bonus")]
-        mkv = Path("/tmp/title05.mkv")
-        result = find_title_for_mkv(mkv, titles)
-        assert result is not None
-        assert result.id == 5
 
-    def test_matches_title_underscore_pattern(self):
-        titles = [_make_title(12, "Extra")]
-        mkv = Path("/tmp/title_12.mkv")
-        result = find_title_for_mkv(mkv, titles)
-        assert result is not None
-        assert result.id == 12
+def test_unknown_file_matches_nothing():
+    assert find_title_for_mkv(Path("unknown.mkv"), [_title(0)]) is None
 
-    def test_returns_first_match(self):
-        titles = [_make_title(0, "First"), _make_title(0, "Second")]
-        mkv = Path("/tmp/t00.mkv")
-        result = find_title_for_mkv(mkv, titles)
-        assert result is not None
-        assert result.name == "First"
+
+def test_disc_order_sorts_numerically():
+    paths = [Path("a_t10.mkv"), Path("a_t100.mkv"), Path("a_t09.mkv")]
+    assert [p.name for p in sorted(paths, key=disc_order)] == [
+        "a_t09.mkv",
+        "a_t10.mkv",
+        "a_t100.mkv",
+    ]

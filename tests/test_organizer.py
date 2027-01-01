@@ -1,262 +1,213 @@
 """Tests for file organization into Emby structure."""
 
+import stat
 from pathlib import Path
 
-from ripper.config.settings import Settings
+import pytest
+
 from ripper.core.disc import ExtraType
 from ripper.core.organizer import (
+    MovieFiles,
+    guess_movie_files,
     organize_movie,
+    organize_multi_disc,
     organize_tv,
     reorganize_staging,
 )
 
-
-def _make_settings(tmp_path: Path) -> Settings:
-    return Settings(
-        staging_dir=tmp_path / "staging",
-        movies_dir=tmp_path / "movies",
-        tv_dir=tmp_path / "tv",
-        device="/dev/null",
-        tmdb_api_key="",
-    )
+NAME = "Test Movie (2024)"
 
 
-def _create_mkv(path: Path, size: int) -> Path:
-    """Create a fake MKV file with given size."""
+def _mkv(path: Path, size: int = 10) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(b"\x00" * size)
+    path.write_bytes(path.name.encode().ljust(size, b"\0"))
     return path
 
 
-class TestOrganizeMovie:
-    def test_main_feature_placed_correctly(self, tmp_path):
-        settings = _make_settings(tmp_path)
-        staging = settings.staging_dir / "Test Movie (2024)"
-        _create_mkv(staging / "title00.mkv", 10000)
+def _tree(root: Path) -> dict[str, str]:
+    """Relative path -> original filename of every file under root."""
+    return {
+        str(p.relative_to(root)): p.read_bytes().rstrip(b"\0").decode()
+        for p in root.rglob("*")
+        if p.is_file()
+    }
 
-        result = organize_movie(staging, "Test Movie (2024)", settings)
 
-        expected = settings.movies_dir / "Test Movie (2024)" / "Test Movie (2024).mkv"
-        assert expected.exists()
-        assert result == settings.movies_dir / "Test Movie (2024)"
+@pytest.fixture
+def staging(settings) -> Path:
+    return settings.staging_dir / NAME
 
-    def test_largest_file_is_main_feature(self, tmp_path):
-        settings = _make_settings(tmp_path)
-        staging = settings.staging_dir / "Test Movie (2024)"
-        _create_mkv(staging / "title00.mkv", 5000)   # smaller
-        _create_mkv(staging / "title01.mkv", 10000)  # largest = main
-        _create_mkv(staging / "title02.mkv", 3000)   # smallest
 
-        organize_movie(staging, "Test Movie (2024)", settings)
+@pytest.fixture
+def mkvmerge(tmp_path, monkeypatch):
+    """Put a fake mkvmerge on PATH that joins its inputs and exits as told."""
 
-        main = settings.movies_dir / "Test Movie (2024)" / "Test Movie (2024).mkv"
-        assert main.exists()
-        assert main.stat().st_size == 10000
-
-    def test_extras_go_to_extras_folder(self, tmp_path):
-        settings = _make_settings(tmp_path)
-        staging = settings.staging_dir / "Test Movie (2024)"
-        _create_mkv(staging / "title00.mkv", 10000)  # main
-        _create_mkv(staging / "title01.mkv", 3000)   # extra
-
-        organize_movie(staging, "Test Movie (2024)", settings)
-
-        extras_dir = settings.movies_dir / "Test Movie (2024)" / "extras"
-        assert extras_dir.exists()
-        assert (extras_dir / "title01.mkv").exists()
-
-    def test_extras_auto_classified_by_name_when_no_map(self, tmp_path):
-        settings = _make_settings(tmp_path)
-        staging = settings.staging_dir / "Test Movie (2024)"
-        _create_mkv(staging / "title00.mkv", 10000)
-        _create_mkv(staging / "Official Trailer.mkv", 3000)
-
-        organize_movie(staging, "Test Movie (2024)", settings)
-
-        movie_dir = settings.movies_dir / "Test Movie (2024)"
-        assert (movie_dir / "trailers" / "Official Trailer.mkv").exists()
-
-    def test_extras_classified_by_map(self, tmp_path):
-        settings = _make_settings(tmp_path)
-        staging = settings.staging_dir / "Test Movie (2024)"
-        _create_mkv(staging / "title00.mkv", 10000)
-        bts = _create_mkv(staging / "title01.mkv", 3000)
-        trailer = _create_mkv(staging / "title02.mkv", 1000)
-
-        extras_map = {
-            bts: ExtraType.BEHIND_THE_SCENES,
-            trailer: ExtraType.TRAILERS,
-        }
-        organize_movie(staging, "Test Movie (2024)", settings, extras_map=extras_map)
-
-        movie_dir = settings.movies_dir / "Test Movie (2024)"
-        assert (movie_dir / "behind the scenes" / "title01.mkv").exists()
-        assert (movie_dir / "trailers" / "title02.mkv").exists()
-
-    def test_no_extras_just_main(self, tmp_path):
-        settings = _make_settings(tmp_path)
-        staging = settings.staging_dir / "Test Movie (2024)"
-        _create_mkv(staging / "title00.mkv", 10000)
-
-        organize_movie(staging, "Test Movie (2024)", settings)
-
-        movie_dir = settings.movies_dir / "Test Movie (2024)"
-        assert (movie_dir / "Test Movie (2024).mkv").exists()
-        # No extras subfolder should exist
-        assert not (movie_dir / "extras").exists()
-
-    def test_staging_dir_cleaned_up(self, tmp_path):
-        settings = _make_settings(tmp_path)
-        staging = settings.staging_dir / "Test Movie (2024)"
-        _create_mkv(staging / "title00.mkv", 10000)
-
-        organize_movie(staging, "Test Movie (2024)", settings)
-
-        # Staging dir should be removed if empty
-        assert not staging.exists()
-
-    def test_extras_names_sanitized_for_smb(self, tmp_path):
-        settings = _make_settings(tmp_path)
-        staging = settings.staging_dir / "Test Movie (2024)"
-        _create_mkv(staging / "title00.mkv", 10000)
-        _create_mkv(staging / 'Interview: The Director.mkv', 3000)
-
-        organize_movie(staging, "Test Movie (2024)", settings)
-
-        movie_dir = settings.movies_dir / "Test Movie (2024)"
-        assert (
-            movie_dir / "interviews" / "Interview - The Director.mkv"
-        ).exists()
-
-    def test_extras_discdb_names_sanitized_for_smb(self, tmp_path):
-        settings = _make_settings(tmp_path)
-        staging = settings.staging_dir / "Test Movie (2024)"
-        _create_mkv(staging / "title00.mkv", 10000)
-        extra = _create_mkv(staging / "title01.mkv", 3000)
-
-        extras_map = {extra: ExtraType.FEATURETTES}
-        names_map = {extra: 'Making Of: "The Movie"'}
-        organize_movie(
-            staging, "Test Movie (2024)", settings,
-            extras_map=extras_map, names_map=names_map,
+    def _install(exit_code: int) -> None:
+        bin_dir = tmp_path / "mkvmerge-bin"
+        bin_dir.mkdir()
+        script = bin_dir / "mkvmerge"
+        script.write_text(
+            "#!/bin/sh\nout=$2; shift 2\n"
+            'for f in "$@"; do [ "$f" = + ] || cat "$f" >> "$out"; done\n'
+            f"echo mkvmerge says hi\nexit {exit_code}\n"
         )
+        script.chmod(script.stat().st_mode | stat.S_IXUSR)
+        monkeypatch.setenv("PATH", f"{bin_dir}:/usr/bin:/bin")
 
-        movie_dir = settings.movies_dir / "Test Movie (2024)"
-        assert (
-            movie_dir / "featurettes" / "Making Of - -The Movie.mkv"
-        ).exists()
+    return _install
 
-    def test_nested_and_uppercase_mkvs_are_moved(self, tmp_path):
-        settings = _make_settings(tmp_path)
-        staging = settings.staging_dir / "Test Movie (2024)"
-        _create_mkv(staging / "title00.MKV", 10000)
-        _create_mkv(staging / "extras" / "behind the scenes.mkv", 3000)
 
-        organize_movie(staging, "Test Movie (2024)", settings)
-
-        movie_dir = settings.movies_dir / "Test Movie (2024)"
-        assert (movie_dir / "Test Movie (2024).mkv").exists()
-        assert (
-            movie_dir
-            / "behind the scenes"
-            / "behind the scenes.mkv"
-        ).exists()
+class TestOrganizeMovie:
+    def test_files_go_where_emby_expects(self, settings, staging):
+        files = MovieFiles(
+            main=_mkv(staging / "t00.mkv"),
+            versions=[_mkv(staging / "t01.mkv"), _mkv(staging / "t02.mkv")],
+            extras={
+                _mkv(staging / "t03.mkv"): ExtraType.BEHIND_THE_SCENES,
+                _mkv(staging / "t04.mkv"): ExtraType.TRAILERS,
+            },
+        )
+        files.names = {
+            staging / "t01.mkv": "Extended Cut",
+            staging / "t02.mkv": "Test Movie",
+            staging / "t03.mkv": 'Making Of: "The Movie"',
+        }
+        assert organize_movie(staging, NAME, files, settings) == (
+            settings.movies_dir / NAME
+        )
+        assert _tree(settings.movies_dir / NAME) == {
+            f"{NAME}.mkv": "t00.mkv",
+            f"{NAME} - Extended Cut.mkv": "t01.mkv",
+            f"{NAME} - Version 3.mkv": "t02.mkv",
+            "behind the scenes/Making Of - -The Movie.mkv": "t03.mkv",
+            "trailers/t04.mkv": "t04.mkv",
+        }
         assert not staging.exists()
+
+    def test_extras_with_the_same_name_are_all_kept(self, settings, staging):
+        # Regression: the second replaced the first
+        extras = {
+            _mkv(staging / f"t0{n}.mkv"): ExtraType.FEATURETTES for n in (1, 2, 3)
+        }
+        files = MovieFiles(
+            _mkv(staging / "t00.mkv"), [], extras, dict.fromkeys(extras, "Gallery")
+        )
+        organize_movie(staging, NAME, files, settings)
+        assert _tree(settings.movies_dir / NAME / "featurettes") == {
+            "Gallery.mkv": "t01.mkv",
+            "Gallery (2).mkv": "t02.mkv",
+            "Gallery (3).mkv": "t03.mkv",
+        }
+
+    def test_existing_movie_is_not_overwritten(self, settings, staging):
+        existing = _mkv(settings.movies_dir / NAME / f"{NAME}.mkv")
+        files = MovieFiles(_mkv(staging / "t00.mkv"))
+        with pytest.raises(FileExistsError, match="not overwriting"):
+            organize_movie(staging, NAME, files, settings)
+        assert existing.read_bytes().startswith(NAME.encode())
+        assert (staging / "t00.mkv").exists()
+
+    def test_guess_takes_the_largest_and_classifies_the_rest(self, staging):
+        small = _mkv(staging / "sub" / "Official Trailer.MKV", 20)
+        large = _mkv(staging / "t01.mkv", 100)
+        files = guess_movie_files(staging)
+        assert files.main == large
+        assert files.extras == {small: ExtraType.TRAILERS}
 
 
 class TestOrganizeTV:
-    def test_episodes_named_correctly(self, tmp_path):
-        settings = _make_settings(tmp_path)
-        staging = settings.staging_dir / "Show-S01"
-        ep1 = _create_mkv(staging / "title00.mkv", 5000)
-        ep2 = _create_mkv(staging / "title01.mkv", 4000)
-
-        episode_map = {ep1: 1, ep2: 2}
-        result = organize_tv(staging, "Breaking Bad", 1, episode_map, settings)
-
-        expected_dir = settings.tv_dir / "Breaking Bad" / "Season 01"
-        assert result == expected_dir
-        assert (expected_dir / "Breaking Bad - S01E01.mkv").exists()
-        assert (expected_dir / "Breaking Bad - S01E02.mkv").exists()
-
-    def test_season_directory_created(self, tmp_path):
-        settings = _make_settings(tmp_path)
-        staging = settings.staging_dir / "Show-S03"
-        ep = _create_mkv(staging / "title00.mkv", 5000)
-
-        episode_map = {ep: 5}
-        result = organize_tv(staging, "Seinfeld", 3, episode_map, settings)
-
-        assert result == settings.tv_dir / "Seinfeld" / "Season 03"
-        assert (result / "Seinfeld - S03E05.mkv").exists()
-
-    def test_staging_cleaned_up(self, tmp_path):
-        settings = _make_settings(tmp_path)
-        staging = settings.staging_dir / "Show-S01"
-        ep = _create_mkv(staging / "title00.mkv", 5000)
-
-        episode_map = {ep: 1}
-        organize_tv(staging, "Show", 1, episode_map, settings)
-
+    def test_existing_show_and_season_folders_are_reused(self, settings, staging):
+        (settings.tv_dir / "Scrubs (2001)" / "Season 1").mkdir(parents=True)
+        episode, bonus = _mkv(staging / "t00.mkv"), _mkv(staging / "t01.mkv")
+        organize_tv(
+            staging,
+            "Scrubs",
+            1,
+            {episode: 7},
+            settings,
+            extras={bonus: ExtraType.EXTRAS},
+            names={bonus: "Bloopers"},
+        )
+        assert _tree(settings.tv_dir) == {
+            "Scrubs (2001)/Season 1/Scrubs (2001) - S01E07.mkv": "t00.mkv",
+            "Scrubs (2001)/Season 1/extras/Bloopers.mkv": "t01.mkv",
+        }
         assert not staging.exists()
+
+    def test_conflict_moves_nothing(self, settings, staging):
+        season = settings.tv_dir / "Show" / "Season 1"
+        _mkv(season / "Show - S01E02.mkv")
+        episodes = {_mkv(staging / "t00.mkv"): 1, _mkv(staging / "t01.mkv"): 2}
+        with pytest.raises(FileExistsError):
+            organize_tv(staging, "Show", 1, episodes, settings)
+        assert sorted(_tree(staging)) == ["t00.mkv", "t01.mkv"]
+        assert len(_tree(season)) == 1
+
+
+class TestOrganizeMultiDisc:
+    def _organize(self, settings):
+        dirs = [settings.staging_dir / f"{NAME}-disc{n}" for n in (1, 2)]
+        discs = [MovieFiles(_mkv(d / f"{d.name}.mkv", 1)) for d in dirs]
+        organize_multi_disc(dirs, discs, NAME, settings)
+        assert not any(d.exists() for d in dirs)
+        return _tree(settings.movies_dir / NAME)
+
+    def test_merge_with_warnings_is_a_success(self, settings, mkvmerge):
+        # Regression: exit code 1 was treated as failure
+        mkvmerge(1)
+        assert self._organize(settings) == {
+            f"{NAME}.mkv": f"{NAME}-disc1.mkv{NAME}-disc2.mkv"
+        }
+
+    def test_failed_merge_falls_back_to_parts(self, settings, mkvmerge):
+        mkvmerge(2)
+        assert self._organize(settings) == {
+            f"{NAME}-part1.mkv": f"{NAME}-disc1.mkv",
+            f"{NAME}-part2.mkv": f"{NAME}-disc2.mkv",
+        }
 
 
 class TestReorganizeStaging:
-    def test_reorganize_staging_processes_movie_tv_and_multi_disc(
-        self, tmp_path
-    ):
-        settings = _make_settings(tmp_path)
-        staging_root = settings.staging_dir
-
-        movie = staging_root / "My Neighbor Totoro (1988)"
-        _create_mkv(movie / "title00.mkv", 10000)
-        _create_mkv(movie / "Official Trailer.mkv", 3000)
-
-        tv = staging_root / "Seinfeld-S03"
-        _create_mkv(tv / "title00.mkv", 5000)
-        _create_mkv(tv / "title01.mkv", 4000)
-
-        disc1 = staging_root / "Lawrence of Arabia (1962)-disc1"
-        disc2 = staging_root / "Lawrence of Arabia (1962)-disc2"
-        _create_mkv(disc1 / "title00.mkv", 9000)
-        _create_mkv(disc2 / "title00.mkv", 8000)
-        _create_mkv(disc2 / "Behind the Scenes.mkv", 2000)
-
-        (staging_root / "empty").mkdir(parents=True, exist_ok=True)
+    def test_each_kind_of_folder_is_organized(self, settings, mkvmerge):
+        mkvmerge(0)
+        root = settings.staging_dir
+        _mkv(root / "Totoro (1988)" / "t00.mkv", 100)
+        # Disc order, not size, decides episode order
+        _mkv(root / "Seinfeld-S03" / "a_t00.mkv", 50)
+        _mkv(root / "Seinfeld-S03" / "a_t01.mkv", 60)
+        _mkv(root / "Arabia (1962)-disc1" / "a.mkv", 1)
+        _mkv(root / "Arabia (1962)-disc2" / "b.mkv", 1)
+        (root / "empty").mkdir()
 
         result = reorganize_staging(settings)
 
         assert result.errors == []
-        assert len(result.movies) == 1
-        assert len(result.tv) == 1
-        assert len(result.multi_disc) == 1
-        assert any(path.name == "empty" for path in result.skipped)
+        assert [p.name for p in result.skipped] == ["empty"]
+        assert _tree(settings.movies_dir) == {
+            "Totoro (1988)/Totoro (1988).mkv": "t00.mkv",
+            "Arabia (1962)/Arabia (1962).mkv": "a.mkvb.mkv",
+        }
+        assert _tree(settings.tv_dir) == {
+            "Seinfeld/Season 3/Seinfeld - S03E01.mkv": "a_t00.mkv",
+            "Seinfeld/Season 3/Seinfeld - S03E02.mkv": "a_t01.mkv",
+        }
 
-        movie_dir = settings.movies_dir / "My Neighbor Totoro (1988)"
-        assert (movie_dir / "My Neighbor Totoro (1988).mkv").exists()
-        assert (movie_dir / "trailers" / "Official Trailer.mkv").exists()
+    def test_backups_are_left_alone(self, settings):
+        # Regression: empty folders inside kept backups were deleted
+        inside = settings.staging_dir / ".backup-disc1" / ".backup" / "BDMV" / "JAR"
+        inside.mkdir(parents=True)
+        assert reorganize_staging(settings).skipped == []
+        assert inside.is_dir()
 
-        season_dir = settings.tv_dir / "Seinfeld" / "Season 03"
-        assert (season_dir / "Seinfeld - S03E01.mkv").exists()
-        assert (season_dir / "Seinfeld - S03E02.mkv").exists()
+    def test_conflict_is_reported_and_the_rest_continue(self, settings):
+        _mkv(settings.movies_dir / "A" / "A.mkv")
+        _mkv(settings.staging_dir / "A" / "t00.mkv")
+        _mkv(settings.staging_dir / "B" / "t00.mkv")
+        result = reorganize_staging(settings)
+        assert [path.name for path, _ in result.errors] == ["A"]
+        assert [path.name for path in result.movies] == ["B"]
 
-        multi_dir = settings.movies_dir / "Lawrence of Arabia (1962)"
-        merged = multi_dir / "Lawrence of Arabia (1962).mkv"
-        part1 = multi_dir / "Lawrence of Arabia (1962) - part1.mkv"
-        part2 = multi_dir / "Lawrence of Arabia (1962) - part2.mkv"
-        assert merged.exists() or (part1.exists() and part2.exists())
-        assert (
-            multi_dir
-            / "behind the scenes"
-            / "Behind the Scenes.mkv"
-        ).exists()
-
-    def test_reorganize_staging_handles_missing_root(self, tmp_path):
-        settings = _make_settings(tmp_path)
-        missing = tmp_path / "does-not-exist"
-
-        result = reorganize_staging(settings, staging_root=missing)
-
+    def test_missing_root(self, settings, tmp_path):
+        result = reorganize_staging(settings, staging_root=tmp_path / "missing")
         assert result.processed_count == 0
         assert result.errors == []
-        assert result.skipped == []

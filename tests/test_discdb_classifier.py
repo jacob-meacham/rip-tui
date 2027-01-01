@@ -8,7 +8,9 @@ from ripper.metadata.classifier import (
 
 
 def _make_title(
-    tid: int, name: str = "Title", duration: int = 300,
+    tid: int,
+    name: str = "Title",
+    duration: int = 300,
     source_file: str = "",
 ) -> Title:
     return Title(
@@ -50,21 +52,25 @@ class TestApplyDiscDbClassifications:
                 "source_file": "00010.mpls",
                 "item_title": "Pilot",
                 "item_type": "Episode",
-                "season": 1,
-                "episode": 1,
+                "season": "1",
+                "episode": "1",
             },
             {
                 "index": 1,
                 "source_file": "00011.mpls",
                 "item_title": "The Train Job",
                 "item_type": "Episode",
-                "season": 1,
-                "episode": 2,
+                "season": "1",
+                "episode": "2",
             },
         ]
         apply_discdb_classifications(titles, discdb_titles)
-        assert titles[0].matched_episode == (1, 1)
-        assert titles[1].matched_episode == (1, 2)
+        found = [
+            (t.discdb_info.season, t.discdb_info.episode)
+            for t in titles
+            if t.discdb_info
+        ]
+        assert found == [(1, 1), (1, 2)]
 
     def test_trailer_classified(self):
         titles = [_make_title(0, source_file="00050.mpls")]
@@ -155,9 +161,8 @@ class TestApplyDiscDbClassifications:
 
         # Title 1 matched by source_file "00249.mpls"
         assert titles[1].is_main_feature is True
-        assert titles[1].discdb_info.item_title == (
-            "Spider-Man: Into the Spider-Verse"
-        )
+        assert titles[1].discdb_info is not None
+        assert titles[1].discdb_info.item_title == ("Spider-Man: Into the Spider-Verse")
 
         # Titles 2, 3 have no source_file match, but since DiscDB
         # identifies a MainMovie, all duration-based mains are demoted
@@ -192,12 +197,10 @@ class TestApplyDiscDbClassifications:
         ]
         apply_discdb_classifications(titles, discdb_titles)
 
-        assert titles[0].discdb_info.item_title == (
-            "Spider-Ham: Caught in a Ham"
-        )
-        assert titles[1].discdb_info.item_title == (
-            "Credits and After Credits Scene"
-        )
+        assert titles[0].discdb_info is not None
+        assert titles[0].discdb_info.item_title == ("Spider-Ham: Caught in a Ham")
+        assert titles[1].discdb_info is not None
+        assert titles[1].discdb_info.item_title == ("Credits and After Credits Scene")
         assert titles[0].is_main_feature is False
         assert titles[1].is_main_feature is False
 
@@ -240,28 +243,32 @@ class TestApplyDiscDbClassifications:
 class TestDetectMediaTypeWithDiscDb:
     def test_movie_from_discdb(self):
         titles = [_make_title(0, duration=300)]
-        assert (
-            detect_media_type(titles, discdb_type="Movie")
-            == MediaType.MOVIE
-        )
+        assert detect_media_type(titles, discdb_type="Movie") == MediaType.MOVIE
 
     def test_series_from_discdb(self):
         titles = [_make_title(0, duration=300)]
-        assert (
-            detect_media_type(titles, discdb_type="Series")
-            == MediaType.TV_SHOW
-        )
+        assert detect_media_type(titles, discdb_type="Series") == MediaType.TV_SHOW
 
     def test_unknown_discdb_type_falls_through(self):
         titles = [_make_title(0, duration=7200)]
-        assert (
-            detect_media_type(titles, discdb_type="Unknown")
-            == MediaType.MOVIE
-        )
+        assert detect_media_type(titles, discdb_type="Unknown") == MediaType.MOVIE
 
     def test_none_discdb_type_uses_heuristics(self):
         titles = [_make_title(0, duration=300)]
-        assert (
-            detect_media_type(titles, discdb_type=None)
-            == MediaType.UNKNOWN
-        )
+        assert detect_media_type(titles, discdb_type=None) == MediaType.UNKNOWN
+
+
+def test_one_discdb_entry_never_claims_two_titles():
+    """Regression: a second copy of the movie was ripped and filed as an extra."""
+    titles = [
+        _make_title(0, duration=7167, source_file="00200.m2ts"),
+        _make_title(1, duration=7167, source_file="00200.mpls"),
+    ]
+    entry = {
+        "source_file": "00200.mpls",
+        "item_title": "Howl's Moving Castle",
+        "item_type": "MainMovie",
+    }
+    apply_discdb_classifications(titles, [entry])
+    assert [t.is_main_feature for t in titles] == [False, True]
+    assert titles[0].discdb_info is None

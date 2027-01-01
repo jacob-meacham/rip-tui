@@ -1,11 +1,14 @@
 """Tests for disc scanner output parsing."""
 
+import pytest
+
 from ripper.config.settings import Settings
+from ripper.core.makemkv import MakeMKVError
 from ripper.core.scanner import (
-    _compute_content_hash,
     _parse_duration,
     _parse_makemkv_output,
     _parse_raw_byte_count,
+    compute_hash_from_backup,
 )
 
 
@@ -125,47 +128,22 @@ TINFO:3,11,0,"1048576"
         assert disc.titles[0].chapter_count == 18
         assert disc.titles[1].chapter_count == 8
 
-    def test_no_hsh_lines_gives_no_content_hash(self, tmp_path):
-        settings = self._settings(tmp_path)
-        disc = _parse_makemkv_output(self.SAMPLE_OUTPUT, settings)
-        assert disc.content_hash is None
+    def test_output_filename_parsed(self, tmp_path):
+        raw = self.SAMPLE_OUTPUT + 'TINFO:0,27,0,"Dune \\"2\\"_t00.mkv"\n'
+        disc = _parse_makemkv_output(raw, self._settings(tmp_path))
+        assert disc.titles[0].output_file == 'Dune "2"_t00.mkv'
+
+    def test_no_titles_reports_why(self, tmp_path):
+        raw = 'MSG:5021,0,0,"This application version is too old.","x"\n'
+        with pytest.raises(MakeMKVError, match="too old"):
+            _parse_makemkv_output(raw, self._settings(tmp_path))
 
 
-class TestHshParsing:
-    """Test HSH line parsing and content hash computation."""
-
-    SAMPLE_WITH_HSH = """\
-CINFO:2,0,"DUNE_PART_TWO"
-HSH:0,00001.m2ts,2024-01-01 00:00:00,34474836992
-HSH:1,00002.m2ts,2024-01-01 00:00:00,4513218560
-HSH:2,00003.m2ts,2024-01-01 00:00:00,322122752
-TINFO:0,2,0,"Dune Part Two"
-TINFO:0,8,0,"18"
-TINFO:0,9,0,"2:46:06"
-TINFO:0,10,0,"34474836992"
-"""
-
-    def _settings(self, tmp_path) -> Settings:
-        return Settings(
-            staging_dir=tmp_path / "staging",
-            movies_dir=tmp_path / "movies",
-            tv_dir=tmp_path / "tv",
-            device="/dev/null",
-            tmdb_api_key="",
-            min_main_length=3600,
-            min_extra_length=30,
-        )
-
-    def test_content_hash_computed(self, tmp_path):
-        settings = self._settings(tmp_path)
-        disc = _parse_makemkv_output(self.SAMPLE_WITH_HSH, settings)
-        assert disc.content_hash is not None
-        assert len(disc.content_hash) == 32
-
-    def test_content_hash_matches_manual(self, tmp_path):
-        settings = self._settings(tmp_path)
-        disc = _parse_makemkv_output(self.SAMPLE_WITH_HSH, settings)
-        expected = _compute_content_hash(
-            [34474836992, 4513218560, 322122752]
-        )
-        assert disc.content_hash == expected
+def test_content_hash_of_backup(tmp_path):
+    """MD5 over stream sizes, in name order, as little-endian int64."""
+    stream = tmp_path / "BDMV" / "STREAM"
+    stream.mkdir(parents=True)
+    (stream / "00002.m2ts").write_bytes(b"xx")
+    (stream / "00001.m2ts").write_bytes(b"x")
+    assert compute_hash_from_backup(tmp_path) == "CA57733A518406F3197F92EC197B0A0A"
+    assert compute_hash_from_backup(tmp_path / "missing") is None

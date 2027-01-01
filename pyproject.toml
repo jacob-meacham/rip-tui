@@ -6,7 +6,6 @@ requires-python = ">=3.11"
 dependencies = [
     "rich>=13.0.0",
     "typer>=0.9.0",
-    "makemkv>=0.3.0",
     "aiohttp>=3.9.0",
     "rapidfuzz>=3.6.0",
     "pydantic>=2.0.0",
@@ -29,6 +28,7 @@ testpaths = ["tests"]
 asyncio_mode = "auto"
 
 [tool.ruff]
+extend-exclude = ["agent-instructions"]
 target-version = "py311"
 src = ["src", "tests"]
 
@@ -36,6 +36,7 @@ src = ["src", "tests"]
 select = ["E", "F", "I", "N", "W", "UP"]
 
 [tool.pyright]
+include = ["src", "tests"]
 pythonVersion = "3.11"
 venvPath = "."
 venv = ".venv"

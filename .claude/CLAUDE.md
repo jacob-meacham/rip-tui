@@ -2,7 +2,7 @@
 
 ## Constitution
 
-This project follows the engineering constitution at `/home/jacob/code/agent-instructions/coding/constitution.md`.
+This project follows the engineering constitution at `/home/jacob/code/agent-instructions/coding/constitution/general.md`.
 
 Key principles:
 - **Simplicity over cleverness** - Write obvious code
@@ -13,7 +13,7 @@ Key principles:
 
 ## Python Reference
 
-This project follows the Python reference architecture at `/home/jacob/code/agent-instructions/coding/python-reference.md`.
+This project follows the Python reference architecture at `/home/jacob/code/agent-instructions/coding/constitution/python.md`.
 
 Key rules:
 - **Always use `uv`** as the package manager and task runner (never pip, virtualenv, or python -m directly)
@@ -25,8 +25,8 @@ Key rules:
 
 ## Codebase
 
-This is a 4K Blu-ray ripping utility for Emby media servers, implemented as a Python TUI application using Textual. It:
-- Uses `makemkvcon` (via python-makemkv) to rip discs
+This is a 4K Blu-ray ripping utility for Emby media servers, implemented as an interactive Python CLI using Typer, Rich and simple-term-menu. It:
+- Runs `makemkvcon` directly to back up and remux discs
 - Organizes output into Emby-compatible folder structures
 - Supports single-disc movies, multi-disc movies, and TV shows
 - Handles extras classification into Emby categories

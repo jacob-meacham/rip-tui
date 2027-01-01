@@ -46,10 +46,17 @@ class Title:
     size_bytes: int
     chapter_count: int
     source_file: str = ""  # e.g. "00249.mpls"
+    output_file: str = ""  # MKV name makemkvcon will use, e.g. "Dune_t00.mkv"
     is_main_feature: bool = False
     suggested_extra_type: ExtraType | None = None
-    matched_episode: tuple[int, int] | None = None  # (season, episode)
     discdb_info: DiscDbTitleInfo | None = None
+
+    @property
+    def display_name(self) -> str:
+        """Curated DiscDB name if known, else the name on the disc."""
+        if self.discdb_info and self.discdb_info.item_title:
+            return self.discdb_info.item_title
+        return self.name
 
     @property
     def duration_display(self) -> str:
@@ -69,18 +76,20 @@ class DiscInfo:
     name: str
     device: str
     titles: list[Title]
-    detected_media_type: MediaType = MediaType.UNKNOWN
-    tmdb_id: int | None = None
-    tmdb_title: str | None = None
-    year: int | None = None
+    media_type: MediaType = MediaType.UNKNOWN
     content_hash: str | None = None
-    discdb_title: str | None = None
-    discdb_year: int | None = None
-    discdb_media_type: MediaType = MediaType.UNKNOWN
+    # From TheDiscDB, or failing that TMDb
+    title: str | None = None
+    year: int | None = None
 
     @property
     def main_titles(self) -> list[Title]:
         return [t for t in self.titles if t.is_main_feature]
+
+    @property
+    def primary_main_title(self) -> Title | None:
+        """The main feature: the largest title flagged as one."""
+        return max(self.main_titles, key=lambda t: t.size_bytes, default=None)
 
     @property
     def extra_titles(self) -> list[Title]:

@@ -75,83 +75,90 @@ def apply_discdb_classifications(
 ) -> None:
     """Apply TheDiscDB title classifications in-place.
 
-    Matches DiscDB entries to titles by source file name (exact match,
-    then stem match for mpls/m2ts differences).
-
     Args:
         titles: Disc titles to classify.
         discdb_titles: Title dicts from DiscDbClient.lookup_disc().
     """
-    # Build source-file lookup for DiscDB entries
-    by_source = {}
-    by_stem = {}
-    for dt in discdb_titles:
-        sf = dt.get("source_file", "")
-        if sf:
-            by_source[sf] = dt
-            by_stem[sf.rsplit(".", 1)[0]] = dt
-        logger.debug(
-            "DiscDB title: index=%s source_file=%r type=%s title=%r",
-            dt.get("index"), sf, dt.get("item_type"), dt.get("item_title"),
-        )
-
     # If DiscDB identifies any MainMovie, demote all duration-based
     # main features first — only DiscDB MainMovie titles should be main.
-    has_discdb_main = any(
-        dt.get("item_type") == "MainMovie" for dt in discdb_titles
-    )
-    if has_discdb_main:
+    if any(entry.get("item_type") == "MainMovie" for entry in discdb_titles):
         for title in titles:
             if title.is_main_feature:
                 title.is_main_feature = False
                 title.suggested_extra_type = classify_extra(title.name)
 
-    for title in titles:
-        # Match by source file, then by stem (mpls vs m2ts)
-        match = by_source.get(title.source_file)
-        if match is None and title.source_file:
-            stem = title.source_file.rsplit(".", 1)[0]
-            match = by_stem.get(stem)
-        if match is None:
-            logger.debug(
-                "Title %d: source_file=%r — no DiscDB match",
-                title.id, title.source_file,
-            )
-            continue
+    for title, entry in _match_by_source(titles, discdb_titles):
         logger.debug(
-            "Title %d: source_file=%r matched DiscDB %r (%s)",
-            title.id, title.source_file,
-            match.get("source_file"), match.get("item_type"),
+            "Title %d (%s) matched DiscDB %s (%s)",
+            title.id,
+            title.source_file,
+            entry.get("source_file"),
+            entry.get("item_type"),
         )
+        _apply_entry(title, entry)
 
-        title.discdb_info = DiscDbTitleInfo(
-            source_file=match.get("source_file", ""),
-            item_title=match.get("item_title", ""),
-            item_type=match.get("item_type", ""),
-            season=match.get("season"),
-            episode=match.get("episode"),
-        )
 
-        item_type = match.get("item_type", "")
-        if item_type == "MainMovie":
-            title.is_main_feature = True
+def _match_by_source(
+    titles: list[Title],
+    entries: list[dict],
+) -> list[tuple[Title, dict]]:
+    """Pair titles with DiscDB entries by source file.
+
+    Exact names win. Only entries left over are then matched by stem, since
+    DiscDB may say mpls where MakeMKV says m2ts. Each entry is used once:
+    a disc can carry both 00200.mpls and 00200.m2ts, and giving both titles
+    the same entry files a second copy of the movie as an extra.
+    """
+    unclaimed = [entry for entry in entries if entry.get("source_file")]
+    unmatched = [title for title in titles if title.source_file]
+    pairs: list[tuple[Title, dict]] = []
+
+    for normalize in (str, _source_stem):
+        by_source = {normalize(e["source_file"]): e for e in reversed(unclaimed)}
+        still_unmatched: list[Title] = []
+        for title in unmatched:
+            entry = by_source.pop(normalize(title.source_file), None)
+            if entry is None:
+                still_unmatched.append(title)
+                continue
+            pairs.append((title, entry))
+            unclaimed.remove(entry)
+        unmatched = still_unmatched
+    return pairs
+
+
+def _source_stem(source_file: str) -> str:
+    return source_file.rsplit(".", 1)[0]
+
+
+def _apply_entry(title: Title, entry: dict) -> None:
+    """Classify one title from its DiscDB entry."""
+    item_type = entry.get("item_type", "")
+    item_title = entry.get("item_title", "")
+    title.discdb_info = DiscDbTitleInfo(
+        source_file=entry.get("source_file", ""),
+        item_title=item_title,
+        item_type=item_type,
+        season=_to_int(entry.get("season")),
+        episode=_to_int(entry.get("episode")),
+    )
+    title.is_main_feature = item_type == "MainMovie"
+    match item_type:
+        case "MainMovie" | "Episode":
             title.suggested_extra_type = None
-        else:
-            title.is_main_feature = False
+        case "Trailer":
+            title.suggested_extra_type = ExtraType.TRAILERS
+        case "DeletedScene":
+            title.suggested_extra_type = ExtraType.DELETED_SCENES
+        case _:
+            # "Extra" or unknown type — classify by curated title
+            title.suggested_extra_type = classify_extra(item_title)
 
-            if item_type == "Episode":
-                season = match.get("season")
-                episode = match.get("episode")
-                if season is not None and episode is not None:
-                    title.matched_episode = (season, episode)
-            elif item_type == "Trailer":
-                title.suggested_extra_type = ExtraType.TRAILERS
-            elif item_type == "DeletedScene":
-                title.suggested_extra_type = ExtraType.DELETED_SCENES
-            else:
-                # "Extra" or unknown type — classify by curated title
-                item_title = match.get("item_title", "")
-                title.suggested_extra_type = classify_extra(item_title)
+
+def _to_int(value: object) -> int | None:
+    """DiscDB serves season and episode as strings; None if not a number."""
+    text = str(value)
+    return int(text) if text.isdigit() else None
 
 
 def detect_media_type(

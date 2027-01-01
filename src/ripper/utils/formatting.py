@@ -2,7 +2,7 @@
 
 import re
 
-_SMB_UNSAFE_RE = re.compile(r'[\\/:*?"<>|]')
+_SMB_UNSAFE_RE = re.compile(r'[\\/:*?"<>|\x00-\x1f]')
 
 
 def sanitize_filename(name: str) -> str:
@@ -11,7 +11,8 @@ def sanitize_filename(name: str) -> str:
     sanitized = name.replace(": ", " - ")
     sanitized = _SMB_UNSAFE_RE.sub("-", sanitized)
     sanitized = re.sub(r"-{2,}", "-", sanitized)
-    return sanitized.strip(" -")
+    # Samba also mangles names that end in a dot or space ("IHHYYM~C.MKV")
+    return sanitized.strip(" -").rstrip(" .")
 
 
 def fmt_duration(seconds: int) -> str:

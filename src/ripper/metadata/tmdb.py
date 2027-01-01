@@ -18,7 +18,9 @@ class TMDbClient:
 
     async def _get_session(self) -> aiohttp.ClientSession:
         if self._session is None or self._session.closed:
-            self._session = aiohttp.ClientSession()
+            self._session = aiohttp.ClientSession(
+                timeout=aiohttp.ClientTimeout(total=15)
+            )
         return self._session
 
     async def close(self) -> None:
@@ -41,14 +43,6 @@ class TMDbClient:
         Returns list of result dicts with keys: id, name, first_air_date, overview.
         """
         return await self._search("search/tv", {"query": query}, "results")
-
-    async def get_movie_details(self, movie_id: int) -> dict:
-        """Get detailed movie info including runtime."""
-        return await self._get(f"movie/{movie_id}")
-
-    async def get_tv_details(self, tv_id: int) -> dict:
-        """Get detailed TV show info."""
-        return await self._get(f"tv/{tv_id}")
 
     async def get_season_episodes(self, tv_id: int, season_num: int) -> list[dict]:
         """Get episodes for a TV season with runtimes."""
@@ -76,6 +70,6 @@ class TMDbClient:
                     logger.error("TMDb API error: %d for %s", resp.status, endpoint)
                     return {}
                 return await resp.json()
-        except aiohttp.ClientError as e:
+        except (aiohttp.ClientError, TimeoutError) as e:
             logger.error("TMDb request failed: %s", e)
             return {}
