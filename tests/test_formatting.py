@@ -52,14 +52,13 @@ class TestFmtRate:
 
 class TestSanitizeFilename:
     def test_replaces_colon(self):
-        assert sanitize_filename(
-            "Spider-Man: Into the Spider-Verse"
-        ) == "Spider-Man - Into the Spider-Verse"
+        assert (
+            sanitize_filename("Spider-Man: Into the Spider-Verse")
+            == "Spider-Man - Into the Spider-Verse"
+        )
 
     def test_replaces_multiple_unsafe_chars(self):
-        assert sanitize_filename('A\\B/C:D*E?F"G<H>I|J') == (
-            "A-B-C-D-E-F-G-H-I-J"
-        )
+        assert sanitize_filename('A\\B/C:D*E?F"G<H>I|J') == ("A-B-C-D-E-F-G-H-I-J")
 
     def test_collapses_multiple_hyphens(self):
         assert sanitize_filename("A::B") == "A-B"
@@ -71,18 +70,17 @@ class TestSanitizeFilename:
         assert sanitize_filename("Dune (2021)") == "Dune (2021)"
 
     def test_preserves_safe_characters(self):
-        assert sanitize_filename("The Movie - Part 1") == (
-            "The Movie - Part 1"
-        )
+        assert sanitize_filename("The Movie - Part 1") == ("The Movie - Part 1")
 
     def test_empty_string(self):
         assert sanitize_filename("") == ""
 
     def test_real_world_title_with_colon(self):
-        result = sanitize_filename(
-            "Spider-Man: Into the Spider-Verse (2018)"
-        )
+        result = sanitize_filename("Spider-Man: Into the Spider-Verse (2018)")
         assert ":" not in result
-        assert result == (
-            "Spider-Man - Into the Spider-Verse (2018)"
-        )
+        assert result == ("Spider-Man - Into the Spider-Verse (2018)")
+
+    def test_trailing_dot_and_control_characters_removed(self):
+        """Samba shows names like these as "IHHYYM~C.MKV"."""
+        assert sanitize_filename("To be continued...") == "To be continued"
+        assert sanitize_filename("Tab\there") == "Tab-here"

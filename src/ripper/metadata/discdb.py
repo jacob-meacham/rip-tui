@@ -109,9 +109,7 @@ class DiscDbClient:
                 },
             ) as resp:
                 if resp.status != 200:
-                    logger.error(
-                        "DiscDB API error: %d", resp.status
-                    )
+                    logger.error("DiscDB API error: %d", resp.status)
                     return None
                 data = await resp.json()
         except (aiohttp.ClientError, TimeoutError) as e:
@@ -147,9 +145,7 @@ class DiscDbClient:
                 },
             ) as resp:
                 if resp.status != 200:
-                    logger.error(
-                        "DiscDB API error: %d", resp.status
-                    )
+                    logger.error("DiscDB API error: %d", resp.status)
                     return None
                 data = await resp.json()
         except (aiohttp.ClientError, TimeoutError) as e:
@@ -189,23 +185,23 @@ def _normalize_titles(raw_titles: list[dict]) -> list[dict]:
         if not t.get("hasItem"):
             continue
         item = t.get("item") or {}
-        titles.append({
-            "index": t.get("index"),
-            "source_file": t.get("sourceFile", ""),
-            "duration": t.get("duration"),
-            "item_title": item.get("title", ""),
-            "item_type": item.get("type", ""),
-            "season": item.get("season"),
-            "episode": item.get("episode"),
-        })
+        titles.append(
+            {
+                "index": t.get("index"),
+                "source_file": t.get("sourceFile", ""),
+                "duration": t.get("duration"),
+                "item_title": item.get("title", ""),
+                "item_type": item.get("type", ""),
+                "season": item.get("season"),
+                "episode": item.get("episode"),
+            }
+        )
     return titles
 
 
 def _extract_disc(data: dict, content_hash: str) -> dict | None:
     """Extract and normalize the matching disc from a GraphQL response."""
-    nodes = (
-        data.get("data", {}).get("mediaItems", {}).get("nodes", [])
-    )
+    nodes = data.get("data", {}).get("mediaItems", {}).get("nodes", [])
     if not nodes:
         return None
 
@@ -240,9 +236,7 @@ def _extract_disc_from_slug(data: dict) -> dict | None:
 
     Expects exactly one node, one release, one disc.
     """
-    nodes = (
-        data.get("data", {}).get("mediaItems", {}).get("nodes", [])
-    )
+    nodes = data.get("data", {}).get("mediaItems", {}).get("nodes", [])
     if not nodes:
         return None
 

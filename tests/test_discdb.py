@@ -44,8 +44,8 @@ class TestComputeContentHash:
         """Test with realistic Blu-ray M2TS file sizes."""
         sizes = [
             34474836992,  # ~32 GB main feature
-            4513218560,   # ~4.2 GB extra
-            322122752,    # ~307 MB trailer
+            4513218560,  # ~4.2 GB extra
+            322122752,  # ~307 MB trailer
         ]
         result = _compute_content_hash(sizes)
         assert len(result) == 32
@@ -152,10 +152,20 @@ class TestParseDiscdbUrl:
 class TestNormalizeTitles:
     def test_filters_no_item(self):
         raw = [
-            {"index": 0, "hasItem": True, "sourceFile": "00001.mpls",
-             "duration": 7200, "item": {"title": "Main", "type": "MainMovie"}},
-            {"index": 1, "hasItem": False, "sourceFile": "00002.mpls",
-             "duration": 60, "item": None},
+            {
+                "index": 0,
+                "hasItem": True,
+                "sourceFile": "00001.mpls",
+                "duration": 7200,
+                "item": {"title": "Main", "type": "MainMovie"},
+            },
+            {
+                "index": 1,
+                "hasItem": False,
+                "sourceFile": "00002.mpls",
+                "duration": 60,
+                "item": None,
+            },
         ]
         result = _normalize_titles(raw)
         assert len(result) == 1
@@ -174,10 +184,18 @@ class TestNormalizeTitles:
 
     def test_episode_fields(self):
         raw = [
-            {"index": 0, "hasItem": True, "sourceFile": "00001.mpls",
-             "duration": 2700,
-             "item": {"title": "Pilot", "type": "Episode",
-                      "season": 1, "episode": 1}},
+            {
+                "index": 0,
+                "hasItem": True,
+                "sourceFile": "00001.mpls",
+                "duration": 2700,
+                "item": {
+                    "title": "Pilot",
+                    "type": "Episode",
+                    "season": 1,
+                    "episode": 1,
+                },
+            },
         ]
         result = _normalize_titles(raw)
         assert result[0]["season"] == 1
@@ -187,23 +205,37 @@ class TestNormalizeTitles:
 class TestExtractDiscFromSlug:
     def _make_response(self, **overrides):
         """Build a minimal valid slug response."""
-        disc = overrides.get("disc", {
-            "format": "Blu-ray",
-            "titles": [
-                {"index": 0, "hasItem": True, "sourceFile": "00001.mpls",
-                 "duration": 7200,
-                 "item": {"title": "Main", "type": "MainMovie",
-                          "season": None, "episode": None}},
-            ],
-        })
+        disc = overrides.get(
+            "disc",
+            {
+                "format": "Blu-ray",
+                "titles": [
+                    {
+                        "index": 0,
+                        "hasItem": True,
+                        "sourceFile": "00001.mpls",
+                        "duration": 7200,
+                        "item": {
+                            "title": "Main",
+                            "type": "MainMovie",
+                            "season": None,
+                            "episode": None,
+                        },
+                    },
+                ],
+            },
+        )
         release = overrides.get("release", {"discs": [disc]})
-        media = overrides.get("media", {
-            "title": "My Neighbor Totoro",
-            "year": 1988,
-            "type": "Movie",
-            "externalids": {"tmdb": 8392, "imdb": "tt0096283"},
-            "releases": [release],
-        })
+        media = overrides.get(
+            "media",
+            {
+                "title": "My Neighbor Totoro",
+                "year": 1988,
+                "type": "Movie",
+                "externalids": {"tmdb": 8392, "imdb": "tt0096283"},
+                "releases": [release],
+            },
+        )
         return {"data": {"mediaItems": {"nodes": [media]}}}
 
     def test_valid_response(self):
@@ -225,8 +257,11 @@ class TestExtractDiscFromSlug:
     def test_no_releases(self):
         data = self._make_response(
             media={
-                "title": "X", "year": 2020, "type": "Movie",
-                "externalids": {}, "releases": [],
+                "title": "X",
+                "year": 2020,
+                "type": "Movie",
+                "externalids": {},
+                "releases": [],
             }
         )
         assert _extract_disc_from_slug(data) is None
@@ -239,13 +274,23 @@ class TestExtractDiscFromSlug:
         disc = {
             "format": "Blu-ray",
             "titles": [
-                {"index": 0, "hasItem": True, "sourceFile": "00001.mpls",
-                 "duration": 7200,
-                 "item": {"title": "Main", "type": "MainMovie"}},
-                {"index": 1, "hasItem": False, "sourceFile": "00002.mpls",
-                 "duration": 60, "item": None},
+                {
+                    "index": 0,
+                    "hasItem": True,
+                    "sourceFile": "00001.mpls",
+                    "duration": 7200,
+                    "item": {"title": "Main", "type": "MainMovie"},
+                },
+                {
+                    "index": 1,
+                    "hasItem": False,
+                    "sourceFile": "00002.mpls",
+                    "duration": 60,
+                    "item": None,
+                },
             ],
         }
         data = self._make_response(disc=disc)
         result = _extract_disc_from_slug(data)
+        assert result is not None
         assert len(result["titles"]) == 1

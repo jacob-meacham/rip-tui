@@ -21,5 +21,6 @@ min_extra_length = 30     # Skip titles < 30s (menus)
 notify_terminal = true               # terminal bell on user-input needed
 notify_slack_webhook_url = ""         # Slack incoming webhook URL (optional)
 
-[ui]
-theme = "dark"
+[emby]                                # scan the library after each rip (optional)
+url = ""                              # e.g. "http://emby.local:8096"
+api_key = ""                          # Emby dashboard > API Keys, or RIPPER_EMBY_API_KEY

@@ -1,747 +1,255 @@
-"""Rip flow operations for the interactive TUI."""
+"""Carry out a planned rip: remux, organize, and tell Emby."""
 
 from __future__ import annotations
 
-import asyncio
 import logging
 import shutil
-import threading
-from dataclasses import dataclass, field
-from pathlib import Path
+from contextlib import contextmanager
 from typing import TYPE_CHECKING
 
-if TYPE_CHECKING:
-    from ripper.notifications import NotificationDispatcher
-
-from rich.console import Console
-
-from ripper.config.settings import Settings
 from ripper.core.disc import DiscInfo, ExtraType, Title
+from ripper.core.makemkv import MakeMKVError
 from ripper.core.organizer import (
-    find_mkv_files,
+    MovieFiles,
     organize_movie,
     organize_multi_disc,
     organize_tv,
 )
-from ripper.core.ripper import (
-    ProgressCallback,
-    backup_disc,
-    remux_all_from_backup,
-    remux_titles_from_backup,
-)
-from ripper.core.scanner import compute_hash_from_backup, scan_disc
-from ripper.metadata.classifier import (
-    apply_discdb_classifications,
-    classify_titles,
-    detect_media_type,
-)
-from ripper.tui.display import (
-    classify_extras_interactive,
-    print_progress,
-    start_rip_with_status,
-)
+from ripper.core.ripper import RipCancelledError, remux_from_backup
+from ripper.integrations.emby import refresh_library
+from ripper.metadata.classifier import classify_extra
+from ripper.notifications import EventType, NotificationEvent
+from ripper.tui.display import classify_extras_interactive, console, print_progress
+from ripper.tui.jobs import RipJob, RipMode, check_destination, movie_titles
+from ripper.tui.prepare import create_backup, load_backup
 from ripper.utils.drive import eject_disc, wait_for_disc
-from ripper.utils.matching import find_title_for_mkv, match_title_id
+from ripper.utils.matching import find_title_for_mkv
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
+    from pathlib import Path
+
+    from ripper.config.settings import Settings
+    from ripper.core.progress import ProgressCallback
+    from ripper.notifications import NotificationDispatcher
 
 logger = logging.getLogger(__name__)
 
-console = Console()
+_DISC_WAIT_SECONDS = 120
 
 
-# ── Backup Pipeline ────────────────────────────────────────────────
-
-
-def create_backup(
-    settings: Settings,
-    staging_dir: Path,
-    on_progress: ProgressCallback | None = None,
-    process_id: str | None = None,
-) -> Path:
-    """Backup disc to staging_dir/.backup, returns backup dir path.
-
-    Args:
-        settings: Application settings (device, paths, etc.).
-        staging_dir: Parent directory; backup is created at .backup/ inside it.
-        on_progress: Optional progress callback (defaults to print_progress).
-        process_id: Optional process identifier for concurrent tracking.
-    """
-    backup_dir = staging_dir / ".backup"
-
-    # Clean up any partial/corrupt leftover backup
-    if backup_dir.exists():
-        shutil.rmtree(backup_dir)
-
-    staging_dir.mkdir(parents=True, exist_ok=True)
-
-    progress_cb = on_progress if on_progress is not None else print_progress
-
-    start_rip_with_status(
-        "Backing up disc...",
-        backup_disc,
-        backup_dir,
-        settings,
-        on_progress=progress_cb,
-        process_id=process_id,
-    )
-
-    return backup_dir
-
-
-def backup_is_valid(backup_dir: Path) -> bool:
-    """Check if a backup directory has BDMV/STREAM with M2TS files."""
-    stream_dir = backup_dir / "BDMV" / "STREAM"
-    if not stream_dir.is_dir():
-        return False
-    return any(stream_dir.glob("*.m2ts"))
-
-
-def _apply_discdb_result(disc_info: DiscInfo, result: dict) -> None:
-    """Populate disc_info fields from a DiscDB result dict."""
-    disc_info.discdb_title = result.get("title")
-    year = result.get("year")
-    if year is not None:
-        disc_info.discdb_year = int(year)
-    discdb_type = result.get("type", "")
-    disc_info.discdb_media_type = detect_media_type(
-        disc_info.titles, discdb_type=discdb_type
-    )
-    apply_discdb_classifications(
-        disc_info.titles, result.get("titles", [])
-    )
-
-
-def enrich_disc_info(
-    disc_info: DiscInfo,
-    backup_dir: Path,
-    settings: Settings,
-) -> None:
-    """Compute content hash from backup and do DiscDB lookup.
-
-    Skips DiscDB API call when discdb_enabled is False,
-    but always computes the content hash from the backup.
-    Falls back to URL-based lookup when hash lookup misses.
-    """
-    content_hash = compute_hash_from_backup(backup_dir)
-    if content_hash:
-        disc_info.content_hash = content_hash
-        console.print(f"  Content hash: [dim]{content_hash}[/]")
-    else:
-        console.print("  [dim]Could not compute content hash[/]")
-        return
-
-    if not settings.discdb_enabled:
-        return
-
-    with console.status(
-        "  [dim]Querying TheDiscDB...[/]", spinner="dots",
-    ):
-        result = _sync_discdb_lookup(content_hash)
-    if result:
-        _apply_discdb_result(disc_info, result)
-        console.print(
-            f"  [green]TheDiscDB[/]: {disc_info.discdb_title}"
-            f" ({disc_info.discdb_year or '?'})"
-        )
-        return
-
-    console.print("  [dim]TheDiscDB: no hash match[/]")
-
-    # Prompt for manual URL fallback
-    try:
-        url = input("  DiscDB URL (Enter to skip): ").strip()
-    except EOFError:
-        url = ""
-    if not url:
-        return
-
-    with console.status(
-        "  [dim]Querying TheDiscDB by URL...[/]", spinner="dots",
-    ):
-        url_result = _sync_discdb_url_lookup(url)
-    if url_result:
-        _apply_discdb_result(disc_info, url_result)
-        console.print(
-            f"  [green]TheDiscDB[/]: {disc_info.discdb_title}"
-            f" ({disc_info.discdb_year or '?'})"
-        )
-    else:
-        console.print("  [dim]TheDiscDB: no match for URL[/]")
-
-
-def remux_from_backup(
-    backup_dir: Path,
-    staging: Path,
-    label: str,
-    settings: Settings,
-    titles: list[Title] | None = None,
-) -> None:
-    """Remux all or specific titles from backup to staging dir."""
-    if titles is not None:
-        start_rip_with_status(
-            f"Remuxing: {label}",
-            remux_titles_from_backup,
-            backup_dir,
-            titles,
-            staging,
-            settings,
-            on_progress=print_progress,
-        )
-    else:
-        start_rip_with_status(
-            f"Remuxing: {label}",
-            remux_all_from_backup,
-            backup_dir,
-            staging,
-            settings,
-            on_progress=print_progress,
-        )
-
-
-def cleanup_backup(staging_dir: Path) -> None:
-    """Remove staging_dir/.backup, handles missing dir gracefully."""
-    backup_dir = staging_dir / ".backup"
-    shutil.rmtree(backup_dir, ignore_errors=True)
-
-
-# ── Background Remux ──────────────────────────────────────────────
-
-
-@dataclass
-class RemuxHandle:
-    """Handle for a background remux thread."""
-
-    thread: threading.Thread
-    staging: Path
-    error: Exception | None = field(default=None, init=False)
-
-    def join(self, timeout: float | None = None) -> None:
-        self.thread.join(timeout=timeout)
-
-    def is_alive(self) -> bool:
-        return self.thread.is_alive()
-
-    def result_or_raise(self) -> None:
-        """Wait for thread, then re-raise any captured error."""
-        self.thread.join()
-        if self.error is not None:
-            raise self.error
-
-
-def start_remux_background(
-    backup_dir: Path,
-    staging: Path,
-    label: str,
-    settings: Settings,
-    titles: list[Title] | None = None,
-    on_progress: ProgressCallback | None = None,
-    process_id: str | None = None,
-) -> RemuxHandle:
-    """Start a remux operation in a background thread.
-
-    Returns a RemuxHandle that can be joined or checked for completion.
-    """
-    handle = RemuxHandle(thread=threading.Thread(daemon=True), staging=staging)
-
-    def _run() -> None:
-        try:
-            if titles is not None:
-                remux_titles_from_backup(
-                    backup_dir, titles, staging, settings,
-                    on_progress=on_progress, process_id=process_id,
-                )
-            else:
-                remux_all_from_backup(
-                    backup_dir, staging, settings,
-                    on_progress=on_progress, process_id=process_id,
-                )
-        except Exception as exc:
-            handle.error = exc
-            logger.error("Background remux failed: %s", exc)
-
-    thread = threading.Thread(target=_run, daemon=True)
-    handle.thread = thread
-    thread.start()
-    return handle
-
-
-def _sync_discdb_lookup(content_hash: str) -> dict | None:
-    """Synchronous DiscDB lookup."""
-    from ripper.metadata.discdb import DiscDbClient
-
-    async def _lookup() -> dict | None:
-        client = DiscDbClient()
-        try:
-            return await client.lookup_disc(content_hash)
-        finally:
-            await client.close()
-
-    try:
-        return asyncio.run(_lookup())
-    except Exception:
-        logger.warning("DiscDB lookup failed", exc_info=True)
-        return None
-
-
-def _sync_discdb_url_lookup(url: str) -> dict | None:
-    """Synchronous DiscDB URL-based lookup."""
-    from ripper.metadata.discdb import DiscDbClient
-
-    async def _lookup() -> dict | None:
-        client = DiscDbClient()
-        try:
-            return await client.lookup_disc_by_url(url)
-        finally:
-            await client.close()
-
-    try:
-        return asyncio.run(_lookup())
-    except Exception:
-        logger.warning("DiscDB URL lookup failed", exc_info=True)
-        return None
-
-
-# ── Rip Flows ──────────────────────────────────────────────────────
-
-
-def _match_mkvs_to_titles(
-    mkvs: list[Path], titles: list[Title],
-) -> dict[Path, Title]:
-    """Match MKV files to disc titles by tXX pattern in filename."""
-    result: dict[Path, Title] = {}
-    for mkv in mkvs:
-        title = find_title_for_mkv(mkv, titles)
-        if title:
-            result[mkv] = title
-    return result
-
-
-def select_remux_titles(disc_info: DiscInfo) -> list[Title] | None:
-    """Return DiscDB-known titles, or None to remux all."""
-    discdb_titles = [t for t in disc_info.titles if t.discdb_info]
-    return discdb_titles if discdb_titles else None
-
-
-def classify_and_organize_movie(
+def run_job(
     settings: Settings,
     disc_info: DiscInfo,
-    name: str,
-    staging: Path,
-    dispatcher: NotificationDispatcher | None = None,
-) -> None:
-    """MKV finding, title matching, extras classification, and organize.
-
-    This is the interactive post-remux step for movie-with-extras.
-    Extracted so batch mode can call it after a background remux finishes.
-    """
-    mkvs = find_mkv_files(staging)
-
-    main_mkv = None
-    extras_map: dict[Path, ExtraType] = {}
-    names_map: dict[Path, str] = {}
-
-    discdb_titles = [t for t in disc_info.titles if t.discdb_info]
-    if discdb_titles:
-        mkv_map = _match_mkvs_to_titles(mkvs, disc_info.titles)
-        for mkv, title in mkv_map.items():
-            if title.is_main_feature:
-                main_mkv = mkv
-            else:
-                extras_map[mkv] = (
-                    title.suggested_extra_type or ExtraType.EXTRAS
-                )
-                if title.discdb_info and title.discdb_info.item_title:
-                    names_map[mkv] = title.discdb_info.item_title
-
-        # Interactive classification for any unmatched MKVs
-        unmatched = [
-            m for m in mkvs
-            if m not in mkv_map and m != main_mkv
-        ]
-        if unmatched:
-            manual = classify_extras_interactive(
-                unmatched, disc_info=disc_info,
-                dispatcher=dispatcher,
-            )
-            extras_map.update(manual)
-    else:
-        # No DiscDB — interactive classification for all extras
-        extras = mkvs[1:]
-        if extras:
-            extras_map = classify_extras_interactive(
-                extras, disc_info=disc_info,
-                dispatcher=dispatcher,
-            )
-
-    console.print("  Organizing files...")
-    organize_movie(
-        staging, name, settings,
-        extras_map=extras_map,
-        main_mkv=main_mkv,
-        names_map=names_map,
-    )
-
-
-def rip_movie_full(
-    settings: Settings,
-    disc_info: DiscInfo,
-    name: str,
+    job: RipJob,
     backup_dir: Path,
-    dispatcher: NotificationDispatcher | None = None,
+    dispatcher: NotificationDispatcher,
 ) -> None:
-    """Rip movie with all extras."""
-    staging = settings.staging_dir / name
-
-    titles = select_remux_titles(disc_info)
-    remux_from_backup(
-        backup_dir, staging, name, settings, titles=titles,
-    )
-
-    classify_and_organize_movie(
-        settings, disc_info, name, staging,
-        dispatcher=dispatcher,
-    )
-
+    """Rip and organize a disc that has been backed up."""
+    check_destination(settings, job)
+    if job.mode == RipMode.MULTI:
+        _run_multi_disc(settings, disc_info, job, backup_dir, dispatcher)
+    else:
+        console.print(f"\n  [bold]Remuxing: {job.name}[/]")
+        created = remux_job(settings, job, backup_dir, print_progress)
+        console.print()
+        organize_job(settings, disc_info, job, created, dispatcher)
     if settings.auto_eject:
         eject_disc(settings.device)
 
-    console.print(
-        f"  [green bold]Done![/]"
-        f" Output: {settings.movies_dir / name}"
+
+def remux_job(
+    settings: Settings,
+    job: RipJob,
+    backup_dir: Path,
+    on_progress: ProgressCallback,
+) -> list[Path]:
+    """Save a job's titles to its staging folder, returning the files."""
+    return remux_from_backup(
+        backup_dir, job.titles, job.staging_dir(settings), settings, on_progress
     )
 
 
-def rip_movie_main(
+def organize_job(
     settings: Settings,
     disc_info: DiscInfo,
-    name: str,
-    backup_dir: Path,
+    job: RipJob,
+    created: list[Path],
+    dispatcher: NotificationDispatcher,
 ) -> None:
-    """Rip main feature only."""
-    staging = settings.staging_dir / name
-    main_titles = disc_info.main_titles
-    if not main_titles:
-        console.print("  [red]No main feature detected[/]")
+    """Move a job's ripped files into the library."""
+    staging = job.staging_dir(settings)
+    if job.mode == RipMode.SELECT:
+        console.print(f"  [green bold]Done![/] Files are in {staging}")
+        console.print("  [dim]Run `rip organize` to move them into the library.[/]")
         return
 
-    remux_from_backup(
-        backup_dir, staging, name, settings, titles=main_titles
-    )
-
     console.print("  Organizing files...")
-    organize_movie(staging, name, settings)
+    if job.mode == RipMode.TV:
+        output = _organize_episodes(settings, disc_info, job, created)
+    else:
+        files = identify_movie_files(disc_info, created, dispatcher)
+        output = organize_movie(staging, job.name, files, settings)
+    _report_done(settings, output)
 
-    if settings.auto_eject:
-        eject_disc(settings.device)
 
-    console.print(
-        f"  [green bold]Done![/]"
-        f" Output: {settings.movies_dir / name}"
+@contextmanager
+def report_outcome(
+    dispatcher: NotificationDispatcher, name: str, disc_name: str
+) -> Iterator[None]:
+    """Notify when a rip finishes or fails. Errors still propagate."""
+    try:
+        yield
+    except RipCancelledError:
+        raise
+    except Exception:
+        dispatcher.notify(
+            NotificationEvent(EventType.RIP_FAILED, f"Rip failed: {name}", disc_name)
+        )
+        raise
+    dispatcher.notify(
+        NotificationEvent(EventType.RIP_COMPLETE, f"Rip complete: {name}", disc_name)
     )
 
 
-def rip_multi_disc(
-    settings: Settings,
+def identify_movie_files(
     disc_info: DiscInfo,
-    name: str,
-    disc_count: int,
-    backup_dir: Path,
-    merge: bool = True,
-    dispatcher: NotificationDispatcher | None = None,
-) -> None:
-    """Rip multi-disc movie.
+    created: list[Path],
+    dispatcher: NotificationDispatcher,
+) -> MovieFiles:
+    """Work out which ripped file is the movie and what the others are.
 
-    Uses the existing backup for disc 1. For discs 2+: eject, wait,
-    scan, backup, enrich, remux, cleanup per disc.
+    Asks the user about extras TheDiscDB does not know.
     """
-    disc_dirs: list[Path] = []
+    titles = {mkv: find_title_for_mkv(mkv, disc_info.titles) for mkv in created}
+    main = _find_main_file(disc_info, titles)
 
-    for d in range(1, disc_count + 1):
-        if d == 1:
-            # Disc 1: remux from the already-created backup
-            disc_staging = settings.staging_dir / f"{name}-disc{d}"
-            remux_from_backup(
-                backup_dir,
-                disc_staging,
-                f"disc {d}/{disc_count}",
-                settings,
-            )
-            disc_dirs.append(disc_staging)
+    files = MovieFiles(main=main)
+    unknown: list[Path] = []
+    for mkv, title in titles.items():
+        if mkv == main:
+            continue
+        if title is None or title.discdb_info is None:
+            unknown.append(mkv)
+            continue
+        files.names[mkv] = title.display_name
+        if title.is_main_feature:
+            files.versions.append(mkv)
         else:
-            eject_disc(settings.device)
-            console.print()
-            if dispatcher and dispatcher.enabled:
-                from ripper.notifications import (
-                    EventType,
-                    NotificationEvent,
-                )
+            files.extras[mkv] = title.suggested_extra_type or ExtraType.EXTRAS
 
-                dispatcher.notify(NotificationEvent(
-                    event_type=EventType.INSERT_DISC,
-                    message=f"Insert disc {d} of {disc_count}",
-                    disc_name=name,
-                ))
-            try:
-                input(f"  Insert disc {d} and press Enter...")
-            except (EOFError, KeyboardInterrupt):
-                console.print("\n  [yellow]Cancelled.[/]")
-                return
-            console.print("  [dim]Waiting for disc...[/]")
-            if not wait_for_disc(
-                settings.device, timeout_seconds=120
-            ):
-                console.print(
-                    f"  [red]Timed out waiting for disc {d}[/]"
-                )
-                return
+    if unknown:
+        files.extras.update(classify_extras_interactive(unknown, disc_info, dispatcher))
+    return files
 
-            # Scan new disc
-            next_disc = scan_disc(settings)
-            classify_titles(
-                next_disc.titles, settings.min_main_length
-            )
 
-            # Backup, enrich, remux, cleanup for this disc
-            disc_staging = settings.staging_dir / f"{name}-disc{d}"
-            next_backup = create_backup(settings, disc_staging)
-            enrich_disc_info(next_disc, next_backup, settings)
+def _find_main_file(disc_info: DiscInfo, titles: dict[Path, Title | None]) -> Path:
+    """The file holding the main feature, or the largest if none was detected."""
+    primary = disc_info.primary_main_title
+    if primary is None:
+        return max(titles, key=lambda mkv: mkv.stat().st_size)
+    for mkv, title in titles.items():
+        if title is primary:
+            return mkv
+    # Guessing here is how an extra ends up filed as the movie.
+    raise MakeMKVError(
+        f"Cannot tell which file is the main feature (title {primary.id}) "
+        f"among: {', '.join(mkv.name for mkv in titles)}"
+    )
 
-            remux_from_backup(
-                next_backup,
-                disc_staging,
-                f"disc {d}/{disc_count}",
-                settings,
-            )
-            cleanup_backup(disc_staging)
-            disc_dirs.append(disc_staging)
+
+def _organize_episodes(
+    settings: Settings, disc_info: DiscInfo, job: RipJob, created: list[Path]
+) -> Path:
+    """Move episodes, and any extras ripped with them, into the TV library."""
+    episode_map: dict[Path, int] = {}
+    extras: dict[Path, ExtraType] = {}
+    names: dict[Path, str] = {}
+    for mkv in created:
+        title = find_title_for_mkv(mkv, disc_info.titles)
+        if title and title.id in job.episodes:
+            episode_map[mkv] = job.episodes[title.id]
+            continue
+        suggested = title.suggested_extra_type if title else None
+        extras[mkv] = suggested or classify_extra(mkv.stem)
+        if title and title.discdb_info:
+            names[mkv] = title.display_name
+    if not episode_map:
+        raise MakeMKVError(f"None of the episodes of {job.name} could be saved")
+    return organize_tv(
+        job.staging_dir(settings),
+        job.name,
+        job.season,
+        episode_map,
+        settings,
+        extras=extras,
+        names=names,
+    )
+
+
+def _run_multi_disc(
+    settings: Settings,
+    disc_info: DiscInfo,
+    job: RipJob,
+    backup_dir: Path,
+    dispatcher: NotificationDispatcher,
+) -> None:
+    """Rip each disc of a multi-disc movie, then join them."""
+    discs: list[MovieFiles] = []
+    staging_dirs: list[Path] = []
+
+    for number in range(1, job.disc_count + 1):
+        staging = job.disc_staging_dir(settings, number)
+        if number > 1:
+            _wait_for_next_disc(settings, job, number, dispatcher)
+            backup_dir = create_backup(settings, staging)
+            disc_info = load_backup(settings, backup_dir)
+
+        console.print(f"\n  [bold]Remuxing: disc {number}/{job.disc_count}[/]")
+        created = remux_from_backup(
+            backup_dir, movie_titles(disc_info), staging, settings, print_progress
+        )
+        console.print()
+        # The caller owns disc 1's backup; the rest are ours to clean up.
+        if number > 1:
+            shutil.rmtree(backup_dir, ignore_errors=True)
+        discs.append(identify_movie_files(disc_info, created, dispatcher))
+        staging_dirs.append(staging)
 
     console.print("  Organizing and merging files...")
-    organize_multi_disc(disc_dirs, name, settings, merge=merge)
-
-    if settings.auto_eject:
-        eject_disc(settings.device)
-
-    console.print(
-        f"  [green bold]Done![/]"
-        f" Output: {settings.movies_dir / name}"
+    output = organize_multi_disc(
+        staging_dirs, discs, job.name, settings, merge=job.merge
     )
+    _report_done(settings, output)
 
 
-def rip_tv(
+def _wait_for_next_disc(
     settings: Settings,
-    disc_info: DiscInfo,
-    show: str,
-    season: int,
-    backup_dir: Path,
+    job: RipJob,
+    number: int,
+    dispatcher: NotificationDispatcher,
 ) -> None:
-    """Rip TV episodes."""
-    staging = settings.staging_dir / f"{show}-S{season:02d}"
-
-    remux_from_backup(
-        backup_dir, staging, f"{show} Season {season}", settings
+    """Eject, then wait for the user to insert the given disc."""
+    eject_disc(settings.device)
+    dispatcher.notify(
+        NotificationEvent(
+            EventType.INSERT_DISC,
+            f"Insert disc {number} of {job.disc_count}",
+            job.name,
+        )
     )
-
-    console.print("  Organizing episodes...")
-    mkvs = find_mkv_files(staging)
-    episode_map = _match_tv_episodes(
-        settings, disc_info, show, season, mkvs
-    )
-
-    season_dir = organize_tv(
-        staging, show, season, episode_map, settings
-    )
-
-    if settings.auto_eject:
-        eject_disc(settings.device)
-
-    console.print(f"  [green bold]Done![/] Output: {season_dir}")
-
-
-def rip_selected(
-    settings: Settings,
-    disc_info: DiscInfo,
-    name: str,
-    selected_ids: set[int],
-    backup_dir: Path,
-) -> None:
-    """Rip selected titles only."""
-    selected = [
-        t
-        for t in disc_info.titles
-        if t.id in selected_ids
-    ]
-    remux_from_backup(
-        backup_dir,
-        settings.staging_dir / name,
-        name,
-        settings,
-        titles=selected,
-    )
-    console.print(
-        f"  [green bold]Done![/]"
-        f" Output: {settings.staging_dir / name}"
-    )
-
-
-# ── TV Episode Matching ─────────────────────────────────────────────
-
-
-def _match_tv_episodes(
-    settings: Settings,
-    disc_info: DiscInfo,
-    show: str,
-    season: int,
-    mkvs: list[Path],
-) -> dict[Path, int]:
-    """Match MKV files to episode numbers."""
-    # Try DiscDB episode data first
-    discdb_result = _try_discdb_episode_match(disc_info, season, mkvs)
-    if discdb_result:
-        return discdb_result
-
-    # Then TMDb duration matching
-    if settings.tmdb_api_key:
+    while True:
         try:
-            result = _try_tmdb_episode_match(
-                settings, disc_info, show, season, mkvs
-            )
-            if result:
-                return result
-        except Exception:
-            logger.warning(
-                "TMDb episode match failed,"
-                " using size-based mapping"
-            )
-
-    # Sequential fallback
-    return {mkv: i + 1 for i, mkv in enumerate(mkvs)}
+            input(f"\n  Insert disc {number} and press Enter...")
+        except EOFError as exc:
+            raise RipCancelledError(f"No disc {number}") from exc
+        console.print("  [dim]Waiting for disc...[/]")
+        if wait_for_disc(settings.device, timeout_seconds=_DISC_WAIT_SECONDS):
+            return
+        console.print(f"  [red]Disc {number} not detected[/]")
 
 
-def _try_discdb_episode_match(
-    disc_info: DiscInfo,
-    season: int,
-    mkvs: list[Path],
-) -> dict[Path, int] | None:
-    """Try to match episodes using TheDiscDB data.
-
-    Returns episode map or None if no DiscDB episode data exists.
-    """
-    # Build mapping from title ID to episode number
-    episode_titles: dict[int, int] = {}
-    for title in disc_info.titles:
-        if (
-            title.discdb_info
-            and title.discdb_info.item_type == "Episode"
-            and title.discdb_info.season == season
-            and title.discdb_info.episode is not None
-        ):
-            episode_titles[title.id] = title.discdb_info.episode
-
-    if not episode_titles:
-        return None
-
-    # Match MKV files to title IDs via filename patterns
-    episode_map: dict[Path, int] = {}
-    for mkv in mkvs:
-        for title_id, ep_num in episode_titles.items():
-            if match_title_id(mkv.stem, title_id):
-                episode_map[mkv] = ep_num
-                break
-
-    # Fill unmatched files with sequential episode numbers
-    used_eps = set(episode_map.values())
-    next_ep = 1
-    for mkv in mkvs:
-        if mkv not in episode_map:
-            while next_ep in used_eps:
-                next_ep += 1
-            episode_map[mkv] = next_ep
-            used_eps.add(next_ep)
-            next_ep += 1
-
-    return episode_map
-
-
-def _try_tmdb_episode_match(
-    settings: Settings,
-    disc_info: DiscInfo,
-    show: str,
-    season: int,
-    mkvs: list[Path],
-) -> dict[Path, int] | None:
-    """Try to match episodes using TMDb runtimes."""
-    from ripper.metadata.matcher import (
-        match_episodes_by_duration,
-        match_title,
-    )
-    from ripper.metadata.tmdb import TMDbClient
-
-    async def _lookup():
-        client = TMDbClient(settings.tmdb_api_key)
-        try:
-            results = await client.search_tv(show)
-            match = match_title(
-                show,
-                results,
-                title_key="name",
-                threshold=settings.fuzzy_threshold,
-            )
-            if not match:
-                return None
-            tv_id = match.get("id")
-            if not tv_id:
-                return None
-            return await client.get_season_episodes(
-                tv_id, season
-            )
-        finally:
-            await client.close()
-
-    episodes = asyncio.run(_lookup())
-    if not episodes:
-        return None
-
-    title_durations = _get_mkv_durations(disc_info, mkvs)
-    episode_runtimes: list[tuple[int, int]] = [
-        (ep["episode_number"], ep.get("runtime", 0) * 60)
-        for ep in episodes
-        if ep.get("runtime")
-    ]
-
-    if not episode_runtimes:
-        return None
-
-    matches = match_episodes_by_duration(
-        title_durations, episode_runtimes
-    )
-    if not matches:
-        return None
-
-    episode_map: dict[Path, int] = {}
-    for idx, ep_num in matches.items():
-        if idx < len(mkvs):
-            episode_map[mkvs[idx]] = ep_num
-
-    # Fill unmatched with next available
-    used_eps = set(episode_map.values())
-    next_ep = 1
-    for mkv in mkvs:
-        if mkv not in episode_map:
-            while next_ep in used_eps:
-                next_ep += 1
-            episode_map[mkv] = next_ep
-            used_eps.add(next_ep)
-            next_ep += 1
-
-    return episode_map
-
-
-def _get_mkv_durations(
-    disc_info: DiscInfo, mkvs: list[Path]
-) -> list[tuple[int, int]]:
-    """Get durations for MKV files from disc_info."""
-    durations: list[tuple[int, int]] = []
-    for i, mkv in enumerate(mkvs):
-        title = find_title_for_mkv(mkv, disc_info.titles)
-        dur = title.duration_seconds if title else 0
-        durations.append((i, dur))
-    return durations
+def _report_done(settings: Settings, output: Path) -> None:
+    console.print(f"  [green bold]Done![/] Output: {output}")
+    if refresh_library(settings):
+        console.print("  [dim]Emby library scan started[/]")

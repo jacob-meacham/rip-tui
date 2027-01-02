@@ -1,14 +1,27 @@
 """Application settings with Pydantic validation and TOML/env var support."""
 
+import logging
 import tomllib
 from pathlib import Path
-from typing import Any, ClassVar
+from typing import Any, ClassVar, Final
 
 from pydantic import Field
 from pydantic_settings import (
     BaseSettings,
     PydanticBaseSettingsSource,
     SettingsConfigDict,
+)
+
+logger = logging.getLogger(__name__)
+
+# TOML keys whose setting has a different name
+_SECTION_ALIASES: Final[dict[tuple[str, str], str]] = {
+    ("device", "path"): "device",
+    ("emby", "url"): "emby_url",
+    ("emby", "api_key"): "emby_api_key",
+}
+_SECTIONS: Final = frozenset(
+    {"metadata", "paths", "device", "ripping", "notifications", "emby"}
 )
 
 
@@ -19,9 +32,7 @@ class Settings(BaseSettings):
         env_prefix="RIPPER_",
     )
 
-    CONFIG_PATH: ClassVar[Path] = (
-        Path.home() / ".config" / "ripper" / "config.toml"
-    )
+    CONFIG_PATH: ClassVar[Path] = Path.home() / ".config" / "ripper" / "config.toml"
 
     # Metadata
     tmdb_api_key: str = ""
@@ -41,10 +52,12 @@ class Settings(BaseSettings):
     # Ripping thresholds (seconds)
     min_main_length: int = Field(
         default=3600,
+        ge=0,
         description="Minimum seconds for main feature",
     )
     min_extra_length: int = Field(
         default=30,
+        ge=0,
         description="Skip titles shorter than this",
     )
 
@@ -52,95 +65,44 @@ class Settings(BaseSettings):
     notify_terminal: bool = True
     notify_slack_webhook_url: str = ""
 
-    # UI
-    theme: str = "dark"
+    # Emby library scan after each rip (both needed to enable)
+    emby_url: str = ""
+    emby_api_key: str = ""
 
     @classmethod
-    def _load_toml_settings(cls) -> dict:
-        """Load config TOML and normalize nested sections."""
+    def _load_toml_settings(cls) -> dict[str, Any]:
+        """Load config TOML, flattening sections into setting names."""
         if not cls.CONFIG_PATH.exists():
             return {}
-
         with cls.CONFIG_PATH.open("rb") as f:
-            data = tomllib.load(f)
+            data: dict[str, Any] = tomllib.load(f)
 
-        if not isinstance(data, dict):
-            return {}
+        flattened: dict[str, Any] = {}
+        for key, value in data.items():
+            if key in _SECTIONS and isinstance(value, dict):
+                section: dict[str, Any] = value
+                for name, item in section.items():
+                    flattened[_SECTION_ALIASES.get((key, name), name)] = item
+            else:
+                flattened[key] = value
 
-        flat_keys = {
-            "tmdb_api_key",
-            "auto_lookup",
-            "fuzzy_threshold",
-            "discdb_enabled",
-            "staging_dir",
-            "movies_dir",
-            "tv_dir",
-            "device",
-            "auto_eject",
-            "min_main_length",
-            "min_extra_length",
-            "notify_terminal",
-            "notify_slack_webhook_url",
-            "theme",
-        }
-        normalized = {
-            k: v
-            for k, v in data.items()
-            if k in flat_keys and not isinstance(v, dict)
-        }
-
-        metadata = data.get("metadata")
-        if isinstance(metadata, dict):
-            for key in (
-                "tmdb_api_key",
-                "auto_lookup",
-                "fuzzy_threshold",
-                "discdb_enabled",
-            ):
-                if key in metadata:
-                    normalized[key] = metadata[key]
-
-        paths = data.get("paths")
-        if isinstance(paths, dict):
-            for key in ("staging_dir", "movies_dir", "tv_dir"):
-                if key in paths:
-                    normalized[key] = paths[key]
-
-        device = data.get("device")
-        if isinstance(device, dict):
-            if "path" in device:
-                normalized["device"] = device["path"]
-            if "device" in device:
-                normalized["device"] = device["device"]
-            if "auto_eject" in device:
-                normalized["auto_eject"] = device["auto_eject"]
-
-        ripping = data.get("ripping")
-        if isinstance(ripping, dict):
-            for key in ("min_main_length", "min_extra_length"):
-                if key in ripping:
-                    normalized[key] = ripping[key]
-
-        notifications = data.get("notifications")
-        if isinstance(notifications, dict):
-            for key in ("notify_terminal", "notify_slack_webhook_url"):
-                if key in notifications:
-                    normalized[key] = notifications[key]
-
-        ui = data.get("ui")
-        if isinstance(ui, dict) and "theme" in ui:
-            normalized["theme"] = ui["theme"]
-
-        return normalized
+        unknown = sorted(flattened.keys() - cls.model_fields.keys())
+        if unknown:
+            logger.warning(
+                "Ignoring unknown settings in %s: %s",
+                cls.CONFIG_PATH,
+                ", ".join(unknown),
+            )
+        return {k: v for k, v in flattened.items() if k in cls.model_fields}
 
     @classmethod
     def settings_customise_sources(
         cls,
         settings_cls: type[BaseSettings],
-        init_settings: "PydanticBaseSettingsSource",
-        env_settings: "PydanticBaseSettingsSource",
-        dotenv_settings: "PydanticBaseSettingsSource",
-        file_secret_settings: "PydanticBaseSettingsSource",
+        init_settings: PydanticBaseSettingsSource,
+        env_settings: PydanticBaseSettingsSource,
+        dotenv_settings: PydanticBaseSettingsSource,
+        file_secret_settings: PydanticBaseSettingsSource,
     ) -> tuple[Any, ...]:
         """Load from init kwargs, then env vars, then TOML file."""
         return (init_settings, env_settings, cls._load_toml_settings)

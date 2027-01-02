@@ -2,24 +2,26 @@
 
 import logging
 import re
+import string
 
 from rapidfuzz import fuzz
 
 logger = logging.getLogger(__name__)
 
-# Patterns to strip from disc names for cleaner matching
+# Edition and format words to strip from disc names for cleaner matching.
+# Each needs a word before it, so a film actually called "Extended" survives.
 DISC_NOISE_PATTERNS = [
-    r"_DISC_?\d+",
-    r"_D\d+",
-    r"_BD\d*",
-    r"_UHD",
-    r"_4K",
-    r"_BLURAY",
-    r"_BLU_?RAY",
-    r"_RETAIL",
-    r"_SPECIAL_EDITION",
-    r"_EXTENDED",
-    r"_DIRECTORS_CUT",
+    r" DISC ?\d+\b",
+    r" D\d+\b",
+    r" BD\d*\b",
+    r" UHD\b",
+    r" 4K\b",
+    r" BLU ?RAY\b",
+    r" RETAIL\b",
+    r"( \d+(ST|ND|RD|TH))? ANNIVERSARY( EDITION)?\b",
+    r" SPECIAL EDITION\b",
+    r" EXTENDED( EDITION| CUT)?\b",
+    r" DIRECTOR'?S CUT\b",
 ]
 
 
@@ -28,16 +30,11 @@ def clean_disc_name(disc_name: str) -> str:
 
     Example: "DUNE_PART_TWO_DISC_1" -> "Dune Part Two"
     """
-    name = disc_name.upper()
+    name = " ".join(disc_name.upper().replace("_", " ").split())
     for pattern in DISC_NOISE_PATTERNS:
         name = re.sub(pattern, "", name)
-
-    # Replace underscores and multiple spaces
-    name = name.replace("_", " ")
-    name = re.sub(r"\s+", " ", name).strip()
-
-    # Title case
-    return name.title()
+    # capwords, unlike str.title(), leaves "50th" and "Howl's" alone
+    return string.capwords(name)
 
 
 def match_title(
@@ -95,9 +92,11 @@ def match_episodes_by_duration(
     episode_runtimes: list[tuple[int, int]],
     tolerance_seconds: int = 120,
 ) -> dict[int, int]:
-    """Match disc titles to TV episodes by duration.
+    """Match disc titles to TV episodes by duration, if that is conclusive.
 
-    Uses greedy matching with tolerance window.
+    TMDb runtimes are whole minutes and most shows have near-identical episode
+    lengths, so picking the closest runtime would shuffle episodes. Returns a
+    mapping only when every title fits exactly one episode.
 
     Args:
         title_durations: List of (title_id, duration_seconds) from disc.
@@ -105,35 +104,19 @@ def match_episodes_by_duration(
         tolerance_seconds: Allowed difference in seconds.
 
     Returns:
-        Dict mapping title_id -> episode_number.
+        Dict mapping title_id -> episode_number, or {} if ambiguous.
     """
     matches: dict[int, int] = {}
-    used_episodes: set[int] = set()
+    for title_id, duration in title_durations:
+        candidates = [
+            episode
+            for episode, runtime in episode_runtimes
+            if abs(duration - runtime) <= tolerance_seconds
+        ]
+        if len(candidates) != 1:
+            return {}
+        matches[title_id] = candidates[0]
 
-    # Sort titles by duration descending for better matching
-    sorted_titles = sorted(title_durations, key=lambda t: t[1], reverse=True)
-    sorted_episodes = sorted(episode_runtimes, key=lambda e: e[1], reverse=True)
-
-    for title_id, title_dur in sorted_titles:
-        best_ep: int | None = None
-        best_diff = float("inf")
-
-        for ep_num, ep_dur in sorted_episodes:
-            if ep_num in used_episodes:
-                continue
-            diff = abs(title_dur - ep_dur)
-            if diff <= tolerance_seconds and diff < best_diff:
-                best_diff = diff
-                best_ep = ep_num
-
-        if best_ep is not None:
-            matches[title_id] = best_ep
-            used_episodes.add(best_ep)
-            logger.info(
-                "Title %d matched to episode %d (diff: %ds)",
-                title_id,
-                best_ep,
-                best_diff,
-            )
-
+    if len(set(matches.values())) != len(matches):
+        return {}
     return matches

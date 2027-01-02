@@ -2,6 +2,7 @@
 
 import json
 import threading
+import time
 from dataclasses import FrozenInstanceError
 from unittest.mock import MagicMock, patch
 
@@ -84,10 +85,12 @@ def test_empty_dispatcher_is_noop():
     assert dispatcher.enabled is False
 
     # Should not raise
-    dispatcher.notify(NotificationEvent(
-        event_type=EventType.ACTION_NEEDED,
-        message="ignored",
-    ))
+    dispatcher.notify(
+        NotificationEvent(
+            event_type=EventType.ACTION_NEEDED,
+            message="ignored",
+        )
+    )
 
 
 def test_dispatcher_enabled_with_notifiers():
@@ -156,9 +159,7 @@ def test_slack_sends_payload_without_disc_name():
 
         req = mock_urlopen.call_args[0][0]
         payload = json.loads(req.data.decode("utf-8"))
-        assert payload["text"] == (
-            "*[rip]* Action Needed: Choose mode"
-        )
+        assert payload["text"] == ("*[rip]* Action Needed: Choose mode")
 
 
 def test_slack_logs_warning_on_network_error(caplog):
@@ -175,10 +176,7 @@ def test_slack_logs_warning_on_network_error(caplog):
         # Should not raise
         notifier.send(event)
 
-    assert any(
-        "Slack notification failed" in r.message
-        for r in caplog.records
-    )
+    assert any("Slack notification failed" in r.message for r in caplog.records)
 
 
 # ── create_dispatcher ────────────────────────────────────────────────
@@ -221,3 +219,18 @@ def test_create_dispatcher_all_disabled():
     dispatcher = create_dispatcher(settings)
     assert dispatcher.enabled is False
     assert len(dispatcher._notifiers) == 0
+
+
+def test_flush_waits_for_sends_in_progress():
+    """Regression: a CLI rip exited before its final message was sent."""
+    sent = []
+
+    class Slow:
+        def send(self, event):
+            time.sleep(0.05)
+            sent.append(event.message)
+
+    dispatcher = NotificationDispatcher([Slow()])
+    dispatcher.notify(NotificationEvent(EventType.RIP_COMPLETE, "done"))
+    dispatcher.flush()
+    assert sent == ["done"]

@@ -27,8 +27,9 @@ auto_eject = false
 min_main_length = 5400
 min_extra_length = 60
 
-[ui]
-theme = "light"
+[emby]
+url = "http://emby:8096"
+api_key = "emby-key"
 """.strip()
     )
     monkeypatch.setattr(Settings, "CONFIG_PATH", config)
@@ -45,7 +46,18 @@ theme = "light"
     assert settings.auto_eject is False
     assert settings.min_main_length == 5400
     assert settings.min_extra_length == 60
-    assert settings.theme == "light"
+    assert settings.emby_url == "http://emby:8096"
+    assert settings.emby_api_key == "emby-key"
+
+
+def test_unknown_setting_is_reported_not_silently_dropped(
+    tmp_path, monkeypatch, caplog
+):
+    config = tmp_path / "config.toml"
+    config.write_text('[paths]\nmovie_dir = "/typo"\n')
+    monkeypatch.setattr(Settings, "CONFIG_PATH", config)
+    assert Settings().movies_dir == Path("/mnt/media/Movies")
+    assert "movie_dir" in caplog.text
 
 
 def test_discdb_enabled_defaults_to_true(tmp_path, monkeypatch):
@@ -114,9 +126,7 @@ notify_slack_webhook_url = "https://hooks.slack.com/test"
     settings = Settings()
 
     assert settings.notify_terminal is False
-    assert settings.notify_slack_webhook_url == (
-        "https://hooks.slack.com/test"
-    )
+    assert settings.notify_slack_webhook_url == ("https://hooks.slack.com/test")
 
 
 def test_notification_env_var_overrides(tmp_path, monkeypatch):
@@ -132,6 +142,4 @@ def test_notification_env_var_overrides(tmp_path, monkeypatch):
     settings = Settings()
 
     assert settings.notify_terminal is False
-    assert settings.notify_slack_webhook_url == (
-        "https://hooks.slack.com/env"
-    )
+    assert settings.notify_slack_webhook_url == ("https://hooks.slack.com/env")

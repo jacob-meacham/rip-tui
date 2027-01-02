@@ -1,13 +1,23 @@
 """Typer CLI interface for ripper."""
 
 import logging
+import shutil
+import tomllib
+from collections.abc import Callable
 from pathlib import Path
-from typing import cast
+from typing import TYPE_CHECKING, Annotated
 
 import typer
+from pydantic import ValidationError
 
 from ripper.config.settings import Settings
+from ripper.core.disc import DiscInfo
+from ripper.core.makemkv import MakeMKVError
 from ripper.core.ripper import RipCancelledError
+from ripper.utils.formatting import sanitize_filename
+
+if TYPE_CHECKING:
+    from ripper.tui.jobs import RipJob
 
 app = typer.Typer(
     name="rip",
@@ -17,215 +27,192 @@ app = typer.Typer(
 
 logger = logging.getLogger(__name__)
 
+# Separate from interactive mode's, which may hold a backup the user kept
+_CLI_BACKUP_DIR = ".pipeline-backup"
 
-def _get_settings() -> Settings:
-    """Load settings, warning on config errors."""
-    try:
-        return Settings()
-    except Exception as e:
-        logger.warning("Failed to load config: %s", e)
-        logger.warning("Using default settings")
-        return Settings.model_construct()
-
-
-@app.callback(invoke_without_command=True)
-def main(
-    ctx: typer.Context,
-    backup: Path | None = typer.Option(
-        None,
+BackupOption = Annotated[
+    Path | None,
+    typer.Option(
         "--backup",
         "-b",
         exists=True,
         file_okay=False,
         dir_okay=True,
         resolve_path=True,
-        help="Path to existing BDMV backup (skips backup step).",
+        help="Path to existing BDMV backup (skips the disc entirely).",
     ),
-    verbose: bool = typer.Option(
-        False, "--verbose", "-v", help="Show debug output.",
-    ),
-) -> None:
-    """Launch interactive TUI if no subcommand given."""
-    logging.basicConfig(
-        level=logging.DEBUG if verbose else logging.INFO,
-        format="%(levelname)s: %(message)s",
-    )
+]
+VerboseOption = Annotated[
+    bool, typer.Option("--verbose", "-v", help="Show debug output.")
+]
 
+
+def _get_settings() -> Settings:
+    """Load settings, exiting if the config is broken.
+
+    Falling back to defaults would rip to the wrong place.
+    """
+    try:
+        return Settings()
+    except (ValidationError, tomllib.TOMLDecodeError, OSError) as exc:
+        typer.echo(f"Bad config ({Settings.CONFIG_PATH}): {exc}", err=True)
+        raise typer.Exit(2) from exc
+
+
+def _configure_logging(verbose: bool) -> None:
+    """Log warnings only, to keep progress display clean, unless verbose."""
+    logging.basicConfig(format="%(levelname)s: %(message)s")
+    logging.getLogger().setLevel(logging.DEBUG if verbose else logging.WARNING)
+
+
+def _safe_name(name: str) -> str:
+    """Make a movie or show name safe to use as a folder name."""
+    safe = sanitize_filename(name)
+    if not safe:
+        raise typer.BadParameter(f"Not usable as a folder name: {name!r}")
+    return safe
+
+
+@app.callback(invoke_without_command=True)
+def main(
+    ctx: typer.Context, backup: BackupOption = None, verbose: VerboseOption = False
+) -> None:
+    """Launch interactive mode if no subcommand given."""
+    _configure_logging(verbose)
     if ctx.invoked_subcommand is not None:
         return
 
     from ripper.tui.app import run_interactive
 
+    run_interactive(_get_settings(), external_backup=backup, verbose=verbose)
+
+
+def _rip(
+    name: str,
+    backup: Path | None,
+    plan: "Callable[[Settings, DiscInfo], RipJob | None]",
+) -> None:
+    """Back up the disc, plan the rip, and run it."""
+    from ripper.notifications import create_dispatcher
+    from ripper.tui.flows import report_outcome, run_job
+    from ripper.tui.prepare import create_backup, load_backup
+
     settings = _get_settings()
-    run_interactive(settings, external_backup=backup, verbose=verbose)
+    dispatcher = create_dispatcher(settings)
+    backup_root = settings.staging_dir / _CLI_BACKUP_DIR
+    backup_dir = backup
+    try:
+        with report_outcome(dispatcher, name, ""):
+            if backup_dir is None:
+                backup_dir = create_backup(settings, backup_root)
+            disc_info = load_backup(settings, backup_dir)
+            job = plan(settings, disc_info)
+            if job is not None:
+                run_job(settings, disc_info, job, backup_dir, dispatcher)
+    except (RipCancelledError, KeyboardInterrupt) as exc:
+        typer.echo("\nCancelled by user.", err=True)
+        raise typer.Exit(1) from exc
+    except (MakeMKVError, OSError, ValueError) as exc:
+        logger.debug("Rip failed", exc_info=True)
+        typer.echo(f"\nError: {exc}", err=True)
+        if backup is None and backup_dir is not None:
+            typer.echo(f"Retry without the disc: --backup '{backup_dir}'", err=True)
+        raise typer.Exit(1) from exc
+    finally:
+        dispatcher.flush()
+    if backup is None:
+        shutil.rmtree(backup_root)
 
 
 @app.command()
 def movie(
-    name: str = typer.Argument(
-        ..., help="Movie name with year, e.g. 'Dune (2021)'"
-    ),
-    no_extras: bool = typer.Option(
-        False, "--no-extras", help="Skip extras, rip main feature only"
-    ),
-    backup: Path | None = typer.Option(
-        None,
-        "--backup",
-        "-b",
-        exists=True,
-        file_okay=False,
-        dir_okay=True,
-        resolve_path=True,
-        help="Path to existing BDMV backup (skips backup step).",
-    ),
+    name: Annotated[
+        str, typer.Argument(help="Movie name with year, e.g. 'Dune (2021)'")
+    ],
+    no_extras: Annotated[
+        bool, typer.Option("--no-extras", help="Rip main feature only")
+    ] = False,
+    backup: BackupOption = None,
 ) -> None:
     """Rip a single-disc movie."""
-    settings = _get_settings()
+    from ripper.tui.jobs import plan_main_feature, plan_movie
 
-    from ripper.core.pipeline import setup_rip
-    from ripper.tui.flows import (
-        cleanup_backup,
-        rip_movie_full,
-        rip_movie_main,
-    )
-
-    try:
-        disc_info, backup_dir = setup_rip(settings, backup)
-
-        if no_extras:
-            rip_movie_main(settings, disc_info, name, backup_dir)
-        else:
-            rip_movie_full(settings, disc_info, name, backup_dir)
-
-        if backup is None:
-            cleanup_backup(settings.staging_dir / name)
-
-        typer.echo(f"Done: {settings.movies_dir / name}")
-    except RipCancelledError:
-        typer.echo("\nCancelled by user.", err=True)
-        raise typer.Exit(1)
-    except Exception as e:
-        logger.error("Rip failed: %s", e, exc_info=True)
-        typer.echo(f"\nError: {e}", err=True)
-        raise typer.Exit(1)
+    safe_name = _safe_name(name)
+    plan = plan_main_feature if no_extras else plan_movie
+    _rip(safe_name, backup, lambda _, disc_info: plan(disc_info, safe_name))
 
 
 @app.command()
 def multi(
-    name: str = typer.Argument(..., help="Movie name with year"),
-    discs: int = typer.Option(
-        2, "--discs", "-d", help="Number of discs"
-    ),
-    no_merge: bool = typer.Option(
-        False,
-        "--no-merge",
-        help="Keep parts separate instead of merging",
-    ),
-    backup: Path | None = typer.Option(
-        None,
-        "--backup",
-        "-b",
-        exists=True,
-        file_okay=False,
-        dir_okay=True,
-        resolve_path=True,
-        help=(
-            "Path to existing BDMV backup for disc 1"
-            " (skips backup step)."
-        ),
-    ),
+    name: Annotated[str, typer.Argument(help="Movie name with year")],
+    discs: Annotated[
+        int, typer.Option("--discs", "-d", min=2, help="Number of discs")
+    ] = 2,
+    no_merge: Annotated[
+        bool,
+        typer.Option("--no-merge", help="Keep parts separate instead of merging"),
+    ] = False,
+    backup: BackupOption = None,
 ) -> None:
-    """Rip a multi-disc movie."""
-    settings = _get_settings()
+    """Rip a multi-disc movie. --backup applies to disc 1."""
+    from ripper.tui.jobs import plan_multi_disc
 
-    from ripper.core.pipeline import setup_rip
-    from ripper.tui.flows import cleanup_backup, rip_multi_disc
-
-    try:
-        disc_info, backup_dir = setup_rip(settings, backup)
-
-        rip_multi_disc(
-            settings, disc_info, name, discs, backup_dir,
-            merge=not no_merge,
-        )
-
-        if backup is None:
-            cleanup_backup(settings.staging_dir / name)
-
-        typer.echo(f"Done: {settings.movies_dir / name}")
-    except RipCancelledError:
-        typer.echo("\nCancelled by user.", err=True)
-        raise typer.Exit(1)
-    except typer.Exit:
-        raise
-    except Exception as e:
-        logger.error("Rip failed: %s", e, exc_info=True)
-        typer.echo(f"\nError: {e}", err=True)
-        raise typer.Exit(1)
+    safe_name = _safe_name(name)
+    _rip(
+        safe_name,
+        backup,
+        lambda _, disc_info: plan_multi_disc(
+            disc_info, safe_name, discs, merge=not no_merge
+        ),
+    )
 
 
 @app.command()
 def tv(
-    show: str = typer.Argument(
-        ..., help="TV show name, e.g. 'Seinfeld'"
-    ),
-    season: int = typer.Argument(..., help="Season number"),
-    backup: Path | None = typer.Option(
-        None,
-        "--backup",
-        "-b",
-        exists=True,
-        file_okay=False,
-        dir_okay=True,
-        resolve_path=True,
-        help="Path to existing BDMV backup (skips backup step).",
-    ),
+    show: Annotated[str, typer.Argument(help="TV show name, e.g. 'Seinfeld'")],
+    season: Annotated[int, typer.Argument(min=0, help="Season number")],
+    first_episode: Annotated[
+        int | None,
+        typer.Option(
+            "--first-episode",
+            "-e",
+            min=1,
+            help="First episode on this disc (default: next one not in the library).",
+        ),
+    ] = None,
+    backup: BackupOption = None,
 ) -> None:
     """Rip a TV disc and organize episodes."""
-    settings = _get_settings()
+    from ripper.tui.jobs import plan_tv
 
-    from ripper.core.pipeline import setup_rip
-    from ripper.tui.flows import cleanup_backup, rip_tv
-
-    try:
-        disc_info, backup_dir = setup_rip(settings, backup)
-        rip_tv(settings, disc_info, show, season, backup_dir)
-
-        staging = settings.staging_dir / f"{show}-S{season:02d}"
-        if backup is None:
-            cleanup_backup(staging)
-
-        season_dir = settings.tv_dir / show / f"Season {season:02d}"
-        typer.echo(f"Done: {season_dir}")
-    except RipCancelledError:
-        typer.echo("\nCancelled by user.", err=True)
-        raise typer.Exit(1)
-    except Exception as e:
-        logger.error("Rip failed: %s", e, exc_info=True)
-        typer.echo(f"\nError: {e}", err=True)
-        raise typer.Exit(1)
+    safe_name = _safe_name(show)
+    _rip(
+        safe_name,
+        backup,
+        lambda settings, disc_info: plan_tv(
+            settings,
+            disc_info,
+            safe_name,
+            season,
+            first_episode=lambda suggested: first_episode or suggested,
+        ),
+    )
 
 
 @app.command()
-def info() -> None:
+def info(backup: BackupOption = None) -> None:
     """Show disc title info without ripping."""
-    settings = _get_settings()
+    from ripper.tui.app import print_disc_summary
+    from ripper.tui.display import print_title_table
+    from ripper.tui.prepare import scan_and_classify
 
-    from ripper.core.scanner import scan_disc
-    from ripper.metadata.classifier import classify_titles
-
-    disc = scan_disc(settings)
-    classify_titles(disc.titles, settings.min_main_length)
-
-    typer.echo(f"Disc: {disc.name}")
-    typer.echo(f"{'':>4s} {'Title':<40s} {'Duration':<12s} {'Size':<10s} {'Ch':>4s}")
-    typer.echo("-" * 75)
-    for t in disc.titles:
-        marker = "*" if t.is_main_feature else " "
-        typer.echo(
-            f" {marker} {t.id:2d} {t.name:<40s} {t.duration_display:<12s} "
-            f"{t.size_display:<10s} {t.chapter_count:4d}"
-        )
+    try:
+        disc = scan_and_classify(_get_settings(), backup)
+    except MakeMKVError as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(1) from exc
+    print_disc_summary(disc)
+    print_title_table(disc, show_source=True)
 
 
 @app.command()
@@ -245,6 +232,7 @@ def organize(
     root = staging or settings.staging_dir
 
     from ripper.core.organizer import reorganize_staging
+    from ripper.integrations.emby import refresh_library
 
     result = reorganize_staging(settings, staging_root=root)
 
@@ -255,6 +243,8 @@ def organize(
         f"tv={len(result.tv)}, "
         f"multi-disc={len(result.multi_disc)}"
     )
+    if result.processed_count and refresh_library(settings):
+        typer.echo("Emby library scan started.")
     if result.skipped:
         typer.echo(f"Skipped: {len(result.skipped)} directory(s)")
     if result.errors:
@@ -276,10 +266,7 @@ def debug_progress(
         dir_okay=False,
         file_okay=True,
         resolve_path=True,
-        help=(
-            "Path to a JSONL trace generated with "
-            "RIPPER_PROGRESS_DEBUG=1"
-        ),
+        help=("Path to a JSONL trace generated with RIPPER_PROGRESS_DEBUG=1"),
     ),
     tail: int = typer.Option(
         10,
@@ -295,103 +282,29 @@ def debug_progress(
     ),
 ) -> None:
     """Summarize a progress debug trace."""
-    from ripper.core.ripper import summarize_progress_trace
+    from ripper.core.progress_debug import summarize_progress_trace
 
     summary = summarize_progress_trace(trace, tail_size=tail)
-    parsed_counts = cast(dict[str, int], summary["parsed_counts"])
-    emitted_counts = cast(dict[str, int], summary["emitted_counts"])
-    final_progress = cast(
-        dict[str, object] | None, summary["final_progress"]
-    )
-    unparsed_lines = cast(
-        list[str], summary["unparsed_progress_lines"]
-    )
-    raw_tail = cast(list[str], summary["raw_tail"])
-    process_exit_code = cast(
-        int | None, summary["process_exit_code"]
-    )
-
     typer.echo(f"Trace: {trace}")
-    typer.echo(
-        "Events: "
-        f"{summary['total_events']} "
-        f"(malformed: {summary['malformed_lines']})"
-    )
-    typer.echo(f"Raw lines: {summary['raw_lines']}")
-    typer.echo(
-        "Parsed lines: "
-        + (
-            ", ".join(
-                f"{kind}={count}"
-                for kind, count in sorted(parsed_counts.items())
-            )
-            if parsed_counts
-            else "none"
-        )
-    )
-    typer.echo(
-        "Progress emits: "
-        + (
-            ", ".join(
-                f"{kind}={count}"
-                for kind, count in sorted(emitted_counts.items())
-            )
-            if emitted_counts
-            else "none"
-        )
-    )
-    typer.echo(
-        "Process exit code: "
-        + (
-            str(process_exit_code)
-            if process_exit_code is not None
-            else "unknown"
-        )
-    )
-
-    if final_progress:
-        title_name = str(final_progress.get("title_name", ""))
-        percent = float(str(final_progress.get("percent", 0.0)))
-        current = int(str(final_progress.get("current_bytes", 0)))
-        total = int(str(final_progress.get("total_bytes", 0)))
-        typer.echo(
-            "Final progress: "
-            f"{percent:.1f}% "
-            f"({current}/{total} bytes) "
-            f"title='{title_name}'"
-        )
-    else:
-        typer.echo("Final progress: none emitted")
-
-    if unparsed_lines:
-        typer.echo("")
-        typer.echo(f"Unparsed PR* lines (tail {len(unparsed_lines)}):")
-        for line in unparsed_lines:
-            typer.echo(f"  {line}")
-
-    if show_raw and raw_tail:
-        typer.echo("")
-        typer.echo(f"Raw line tail ({len(raw_tail)}):")
-        for line in raw_tail:
+    typer.echo(f"Raw lines: {summary.raw_lines}")
+    typer.echo(f"Progress updates: {summary.progress_updates}")
+    typer.echo(f"Malformed lines: {summary.malformed_lines}")
+    typer.echo(f"Process exit code: {summary.exit_code}")
+    typer.echo(f"Final progress: {summary.final_progress}")
+    if show_raw:
+        typer.echo(f"\nRaw line tail ({len(summary.raw_tail)}):")
+        for line in summary.raw_tail:
             typer.echo(f"  {line}")
 
 
 @app.command()
-def batch(
-    verbose: bool = typer.Option(
-        False, "--verbose", "-v", help="Show debug output.",
-    ),
-) -> None:
-    """Batch-rip multiple discs with pipelined backup and remux."""
-    logging.basicConfig(
-        level=logging.DEBUG if verbose else logging.INFO,
-        format="%(levelname)s: %(message)s",
-    )
+def batch(verbose: VerboseOption = False) -> None:
+    """Batch-rip multiple discs with overlapping backup and remux."""
+    from ripper.tui.batch import run_batch
 
-    from ripper.tui.app import run_batch
-
-    settings = _get_settings()
-    run_batch(settings, verbose=verbose)
+    if verbose:
+        _configure_logging(verbose)
+    run_batch(_get_settings(), verbose=verbose)
 
 
 @app.command()

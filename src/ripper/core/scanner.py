@@ -1,26 +1,42 @@
-"""Disc scanning using python-makemkv."""
+"""Scan a disc or backup with makemkvcon and parse the result."""
 
 import hashlib
 import logging
-import shutil
+import re
 import struct
 import subprocess
 from pathlib import Path
+from typing import Final
 
 from ripper.config.settings import Settings
 from ripper.core.disc import DiscInfo, Title
+from ripper.core.makemkv import (
+    MakeMKVError,
+    backup_source,
+    describe_errors,
+    device_source,
+    info_command,
+    parse_message,
+    require_makemkv,
+    unescape,
+)
 
 logger = logging.getLogger(__name__)
 
+_SCAN_TIMEOUT_SECONDS: Final = 300
 
-class MakeMKVNotFoundError(RuntimeError):
-    """Raised when makemkvcon is not installed."""
-
-    def __init__(self) -> None:
-        super().__init__(
-            "makemkvcon not found. "
-            "Install MakeMKV: https://www.makemkv.com/download/"
-        )
+# TINFO attribute IDs (AP_ItemAttributeId in makemkvcon's apdefs.h)
+_TITLE_ATTRIBUTES: Final = {
+    2: "name",
+    8: "chapters",
+    9: "duration",
+    10: "size_text",  # e.g. "32.1 GB"
+    11: "size_bytes",
+    16: "source_file",
+    27: "output_file",
+}
+_TITLE_INFO_RE: Final = re.compile(r'^TINFO:(\d+),(\d+),\d+,"(.*)"')
+_DISC_NAME_RE: Final = re.compile(r'^CINFO:2,\d+,"(.*)"')
 
 
 def _parse_duration(duration_str: str) -> int:
@@ -53,9 +69,7 @@ def _parse_raw_byte_count(size_str: str) -> int:
     return int(cleaned) if cleaned else 0
 
 
-def scan_disc(
-    settings: Settings, backup_dir: Path | None = None,
-) -> DiscInfo:
+def scan_disc(settings: Settings, backup_dir: Path | None = None) -> DiscInfo:
     """Scan the disc (or a backup directory) and return structured info.
 
     Args:
@@ -65,32 +79,27 @@ def scan_disc(
 
     Raises:
         MakeMKVNotFoundError: If makemkvcon is not installed.
-        RuntimeError: If scan fails or no titles found.
+        MakeMKVError: If the scan fails or finds no titles.
     """
-    if not shutil.which("makemkvcon"):
-        raise MakeMKVNotFoundError()
-
-    if backup_dir is not None:
-        source = f"file:{backup_dir}"
-        logger.info("Scanning backup at %s...", backup_dir)
-    else:
-        source = f"dev:{settings.device}"
-        logger.info("Scanning disc at %s...", settings.device)
+    require_makemkv()
+    source = backup_source(backup_dir) if backup_dir else device_source(settings)
+    logger.info("Scanning %s...", source)
 
     try:
         result = subprocess.run(
-            ["makemkvcon", "-r", "info", source],
+            info_command(settings, source),
             capture_output=True,
             text=True,
-            timeout=300,
+            errors="replace",
+            timeout=_SCAN_TIMEOUT_SECONDS,
         )
-    except subprocess.TimeoutExpired:
-        raise RuntimeError("Disc scan timed out after 5 minutes")
+    except subprocess.TimeoutExpired as exc:
+        raise MakeMKVError(
+            f"Scan of {source} timed out after {_SCAN_TIMEOUT_SECONDS}s"
+        ) from exc
 
     if result.returncode != 0 and not result.stdout:
-        raise RuntimeError(
-            f"makemkvcon failed: {result.stderr.strip()}"
-        )
+        raise MakeMKVError(f"makemkvcon failed: {result.stderr.strip()}")
 
     return _parse_makemkv_output(result.stdout, settings)
 
@@ -139,92 +148,44 @@ def compute_hash_from_backup(backup_dir: Path) -> str | None:
 def _parse_makemkv_output(raw: str, settings: Settings) -> DiscInfo:
     """Parse raw makemkvcon output into DiscInfo."""
     disc_name = "UNKNOWN_DISC"
-    title_data: dict[int, dict[str, str]] = {}
-    hsh_sizes: list[int] = []
+    attributes: dict[int, dict[str, str]] = {}
+    lines = raw.splitlines()
 
-    for line in raw.splitlines():
-        # Disc name: CINFO:2,0,"name"
-        if line.startswith('CINFO:2,0,"'):
-            disc_name = line.split('"')[1]
-            continue
+    for line in lines:
+        if match := _DISC_NAME_RE.match(line):
+            disc_name = unescape(match.group(1))
+        elif match := _TITLE_INFO_RE.match(line):
+            title_id, code, value = match.groups()
+            key = _TITLE_ATTRIBUTES.get(int(code))
+            if key:
+                attributes.setdefault(int(title_id), {})[key] = unescape(value)
 
-        # HSH line: HSH:{index},{filename},{datetime},{size}
-        if line.startswith("HSH:"):
-            parts = line[4:].split(",")
-            if len(parts) >= 4:
-                try:
-                    hsh_sizes.append(int(parts[3]))
-                except ValueError:
-                    pass
-            continue
-
-        # Title info: TINFO:title_id,code,subcode,"value"
-        if not line.startswith("TINFO:"):
-            continue
-
-        # Parse TINFO:N,code,subcode,"value"
-        try:
-            prefix, value_part = line.split(",", 1)
-            tid = int(prefix.split(":")[1])
-            parts = value_part.split(",", 2)
-            code = int(parts[0])
-            value = parts[2].strip('"')
-        except (ValueError, IndexError):
-            continue
-
-        if tid not in title_data:
-            title_data[tid] = {}
-
-        match code:
-            case 2:
-                title_data[tid]["name"] = value
-            case 8:
-                title_data[tid]["chapters"] = value
-            case 9:
-                title_data[tid]["duration"] = value
-            case 10:
-                # Text size (e.g. "32.1 GB") — only use as fallback
-                if "size" not in title_data[tid]:
-                    title_data[tid]["size"] = value
-            case 11:
-                # Raw byte count — always prefer over text size
-                title_data[tid]["size"] = value
-            case 16:
-                title_data[tid]["source_file"] = value
-            case 26:
-                title_data[tid]["segments_map"] = value
-
-    # Build Title objects
-    titles: list[Title] = []
-    for tid in sorted(title_data.keys()):
-        data = title_data[tid]
-        duration = _parse_duration(data.get("duration", "0:00:00"))
-
-        if duration < settings.min_extra_length:
-            continue
-
-        title = Title(
-            id=tid,
-            name=data.get("name", f"Title {tid}"),
-            duration_seconds=duration,
-            size_bytes=_parse_raw_byte_count(data.get("size", "0")),
-            chapter_count=int(data.get("chapters", "0")),
-            source_file=data.get("source_file", ""),
-            is_main_feature=duration >= settings.min_main_length,
-        )
-        titles.append(title)
-
+    titles = [
+        _build_title(title_id, data, settings)
+        for title_id, data in sorted(attributes.items())
+    ]
+    titles = [t for t in titles if t.duration_seconds >= settings.min_extra_length]
     if not titles:
-        raise RuntimeError("No rippable titles found on disc")
+        messages = [m for line in lines if (m := parse_message(line))]
+        raise MakeMKVError(
+            f"No rippable titles found on disc{describe_errors(messages)}"
+        )
 
-    content_hash = _compute_content_hash(hsh_sizes)
+    logger.info("Found %d title(s) on disc '%s'", len(titles), disc_name)
+    return DiscInfo(name=disc_name, device=settings.device, titles=titles)
 
-    logger.info(
-        "Found %d title(s) on disc '%s'", len(titles), disc_name
-    )
-    return DiscInfo(
-        name=disc_name,
-        device=settings.device,
-        titles=titles,
-        content_hash=content_hash or None,
+
+def _build_title(title_id: int, data: dict[str, str], settings: Settings) -> Title:
+    """Build a Title from its TINFO attributes."""
+    duration = _parse_duration(data.get("duration", ""))
+    size = data.get("size_bytes") or data.get("size_text", "")
+    return Title(
+        id=title_id,
+        name=data.get("name", f"Title {title_id}"),
+        duration_seconds=duration,
+        size_bytes=_parse_raw_byte_count(size),
+        chapter_count=int(data.get("chapters", "0")),
+        source_file=data.get("source_file", ""),
+        output_file=data.get("output_file", ""),
+        is_main_feature=duration >= settings.min_main_length,
     )
