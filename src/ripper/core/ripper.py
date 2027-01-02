@@ -137,12 +137,18 @@ def _remux_title(
 ) -> set[Path]:
     """Remux one title, returning the files it created."""
     existing = set(output_dir.glob("*.mkv"))
-    messages = _run_makemkv(
-        mkv_command(settings, backup_source(backup_dir), str(title.id), output_dir),
-        on_progress,
-        label=label,
-        expected_bytes=title.size_bytes,
-    )
+    try:
+        messages = _run_makemkv(
+            mkv_command(settings, backup_source(backup_dir), str(title.id), output_dir),
+            on_progress,
+            label=label,
+            expected_bytes=title.size_bytes,
+        )
+    except BaseException:
+        # Includes Ctrl+C. A partial file looks like a finished rip later on.
+        for partial in set(output_dir.glob("*.mkv")) - existing:
+            partial.unlink()
+        raise
     created = set(output_dir.glob("*.mkv")) - existing
 
     # makemkvcon can exit 0 after failing to save, so judge by the result.

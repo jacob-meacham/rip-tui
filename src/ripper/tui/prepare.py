@@ -6,6 +6,7 @@ from pathlib import Path
 
 from ripper.config.settings import Settings
 from ripper.core.disc import DiscInfo, MediaType
+from ripper.core.makemkv import MakeMKVError
 from ripper.core.progress import ProgressCallback
 from ripper.core.ripper import backup_disc, backup_is_valid
 from ripper.core.scanner import compute_hash_from_backup, scan_disc
@@ -21,10 +22,12 @@ from ripper.metadata.lookup import (
 )
 from ripper.metadata.matcher import clean_disc_name
 from ripper.tui.display import console, print_progress
+from ripper.utils.drive import check_drive
 
 logger = logging.getLogger(__name__)
 
 _BACKUP_DIR_NAME = ".backup"
+_PARTIAL_BACKUP_DIR_NAME = ".backup.partial"
 
 
 def scan_and_classify(settings: Settings, backup_dir: Path | None = None) -> DiscInfo:
@@ -42,13 +45,29 @@ def create_backup(
     staging_dir: Path,
     on_progress: ProgressCallback | None = None,
 ) -> Path:
-    """Backup the disc to staging_dir/.backup, replacing any backup there."""
+    """Backup the disc to staging_dir/.backup, replacing any backup there.
+
+    The old backup is kept until the new one is complete, so a failed or
+    cancelled attempt neither loses it nor leaves a partial one to be reused.
+    """
     backup_dir = backup_path(staging_dir)
+    partial_dir = staging_dir / _PARTIAL_BACKUP_DIR_NAME
+    if partial_dir.exists():
+        shutil.rmtree(partial_dir)
+    console.print("\n  [bold]Backing up disc...[/]")
+    try:
+        backup_disc(partial_dir, settings, on_progress=on_progress or print_progress)
+    except BaseException as exc:
+        shutil.rmtree(partial_dir, ignore_errors=True)
+        if isinstance(exc, MakeMKVError) and not check_drive(settings.device):
+            raise MakeMKVError(
+                f"{exc} There is no readable disc in {settings.device}."
+            ) from exc
+        raise
+    console.print()
     if backup_dir.exists():
         shutil.rmtree(backup_dir)
-    console.print("\n  [bold]Backing up disc...[/]")
-    backup_disc(backup_dir, settings, on_progress=on_progress or print_progress)
-    console.print()
+    partial_dir.rename(backup_dir)
     return backup_dir
 
 

@@ -116,3 +116,18 @@ def test_ctrl_c_stops_the_process(insert_disc, settings, out, monkeypatch):
     with pytest.raises(KeyboardInterrupt):
         backup_disc(out, settings, on_progress=_interrupt)
     assert spawned[0].poll() is not None
+
+
+def test_interrupted_title_leaves_no_partial_file(insert_disc, settings, out, tmp_path):
+    # Regression: the partial file could later be organized as a finished movie
+    insert_disc([("a.mpls", 600, 100), ("b.mpls", 600, 100)])
+
+    def _interrupt_second(progress):
+        if progress.label.startswith("[2/2]"):
+            raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        remux_from_backup(
+            tmp_path, [_title(0), _title(1)], out, settings, _interrupt_second
+        )
+    assert [p.name for p in out.iterdir()] == ["TEST_DISC_t00.mkv"]

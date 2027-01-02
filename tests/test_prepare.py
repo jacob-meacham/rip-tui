@@ -3,6 +3,7 @@
 import pytest
 
 from ripper.core.disc import MediaType
+from ripper.core.makemkv import MakeMKVError
 from ripper.metadata.lookup import TitleMatch
 from ripper.tui import prepare
 
@@ -66,3 +67,23 @@ def test_new_backup_replaces_a_partial_one(settings, insert_disc):
 def test_folder_that_is_not_a_backup_is_rejected(settings, tmp_path):
     with pytest.raises(FileNotFoundError, match="Invalid backup"):
         prepare.load_backup(settings, tmp_path)
+
+
+def test_failed_backup_keeps_the_previous_one(backup, settings, insert_disc):
+    # Regression: the old backup was deleted before the disc was even read
+    insert_disc([], backup_fails=True)
+    with pytest.raises(MakeMKVError, match="no readable disc in /dev/null"):
+        prepare.create_backup(settings, settings.staging_dir)
+    assert (backup / "BDMV" / "STREAM" / "00001.m2ts").exists()
+    assert list(settings.staging_dir.iterdir()) == [backup]
+
+
+def test_interrupted_backup_is_not_left_looking_complete(settings, insert_disc):
+    insert_disc([])
+
+    def _interrupt(_):
+        raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        prepare.create_backup(settings, settings.staging_dir, _interrupt)
+    assert list(settings.staging_dir.iterdir()) == []
